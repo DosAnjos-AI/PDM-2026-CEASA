@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cria a VM do Airflow e da as permissoes a conta de servico. NAO E EXECUTADO por
+# Cria a VM do Airflow e a conta de servico dela, com as permissoes. NAO E EXECUTADO por
 # rotina: gera custo (e2-medium, ~US$ 25/mes ligada 24h). Rodar so com aval do grupo.
 #
 # Idempotente: VM, regra de firewall e papeis ja existentes sao mantidos.
@@ -18,7 +18,10 @@ PROJETO="${CEASA_PROJETO:-pdm-ceasa}"
 ZONA="${CEASA_ZONA:-us-central1-a}"
 VM="${CEASA_VM_AIRFLOW:-airflow-ceasa}"
 TIPO_MAQUINA="${CEASA_TIPO_MAQUINA:-e2-medium}"
-CONTA_SERVICO="airflow-mlops@${PROJETO}.iam.gserviceaccount.com"
+# Conta propria do orquestrador. Nao reaproveita airflow-mlops, que e a identidade
+# do job treino-precos: dar papel a ela ampliaria o que o job do MLOps pode fazer.
+NOME_CONTA="airflow-orquestrador"
+CONTA_SERVICO="${NOME_CONTA}@${PROJETO}.iam.gserviceaccount.com"
 # Minimo para as DAGs: disparar e ler Cloud Run Jobs, consultar BigQuery, publicar no Pub/Sub
 PAPEIS=(
   roles/run.developer
@@ -35,20 +38,16 @@ if ! command -v docker >/dev/null; then
 fi'
 
 # --- Conta de servico ---
-gcloud iam service-accounts describe "$CONTA_SERVICO" --project "$PROJETO" >/dev/null \
-  || { echo "ERRO: conta de servico $CONTA_SERVICO nao existe." >&2; exit 1; }
+if ! gcloud iam service-accounts describe "$CONTA_SERVICO" --project "$PROJETO" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "$NOME_CONTA" --project "$PROJETO" \
+    --display-name "Airflow (orquestracao CEASA)"
+fi
 
 for papel in "${PAPEIS[@]}"; do
   gcloud projects add-iam-policy-binding "$PROJETO" \
     --member "serviceAccount:$CONTA_SERVICO" --role "$papel" --condition None --quiet >/dev/null
   echo "papel ok: $papel"
 done
-# Para o CloudRunExecuteJobOperator disparar o job com a identidade dele
-gcloud iam service-accounts add-iam-policy-binding \
-  "$(gcloud run jobs describe treino-precos --region us-central1 --project "$PROJETO" --format 'value(spec.template.spec.template.spec.serviceAccountName)')" \
-  --member "serviceAccount:$CONTA_SERVICO" --role roles/iam.serviceAccountUser --project "$PROJETO" --quiet >/dev/null \
-  || echo "AVISO: conferir roles/iam.serviceAccountUser nas contas dos jobs."
-
 # --- Firewall: SSH so pela faixa do IAP ---
 if ! gcloud compute firewall-rules describe permitir-iap-ssh --project "$PROJETO" >/dev/null 2>&1; then
   gcloud compute firewall-rules create permitir-iap-ssh --project "$PROJETO" \

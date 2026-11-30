@@ -47,9 +47,11 @@ services:
 
   airflow-init:
     <<: *airflow-comum
-    entrypoint: /bin/bash
+    # Mantem o entrypoint oficial da imagem: e ele que registra o AIRFLOW_UID como
+    # usuario do conteiner (sem isso o Airflow aborta com "user has no username").
     # Idempotente: migrate e seguro de repetir; usuario ja existente nao e erro
     command:
+      - bash
       - -c
       - |
         airflow db migrate &&

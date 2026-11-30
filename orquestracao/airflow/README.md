@@ -47,7 +47,7 @@ O painel fica em http://localhost:8080. As DAGs aparecem pausadas. Para testar s
 
 ## ☁️ Rodar na VM (quando aprovado)
 
-`bash orquestracao/airflow/infra/criar_vm.sh` cria a VM `airflow-ceasa` (e2-medium, cerca de US$ 25/mês ligada 24h) com a conta `airflow-mlops`. O acesso ao painel é **só por túnel IAP**, porque a porta 8080 não é exposta. Os passos estão no cabeçalho do script.
+`bash orquestracao/airflow/infra/criar_vm.sh` cria a VM `airflow-ceasa` (e2-medium, cerca de US$ 25/mês ligada 24h) com a conta própria `airflow-orquestrador`, criada pelo script. O acesso ao painel é **só por túnel IAP**, porque a porta 8080 não é exposta. Os passos estão no cabeçalho do script.
 
 ## ✅ Checklist de ativação (nesta ordem)
 

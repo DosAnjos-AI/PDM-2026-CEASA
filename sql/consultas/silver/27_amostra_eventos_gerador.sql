@@ -26,5 +26,5 @@ WHERE preco_comum IS NOT NULL
   AND data > DATE_SUB(
         (SELECT MAX(data) FROM `pdm-ceasa.silver.ceasa_unificado`),
         INTERVAL janela_dias DAY)
-ORDER BY RAND()
-LIMIT tamanho_amostra;
+-- LIMIT nao aceita variavel no BigQuery; o sorteio limita pelo QUALIFY
+QUALIFY ROW_NUMBER() OVER (ORDER BY RAND()) <= tamanho_amostra;

@@ -1,9 +1,13 @@
-"""DAG ceasa_ingestao_diaria: coleta, clima, prata/ouro e conferência, em ordem.
+"""DAG ceasa_ingestao_diaria: coleta (dias úteis), prata/ouro e conferência, em ordem.
 
-Substitui, quando for ativada, três gatilhos do Cloud Scheduler:
-  ciclo-ceasa-scheduler-trigger (14:00 seg-sex), clima-diario-trigger e
-  atualizar-prata-ouro-diario-trigger (16:30). Antes de despausar esta DAG, pausar
-  esses gatilhos para o job não rodar duas vezes.
+Roda todo dia às 14:00. Em dia útil coleta as CEASAs; no fim de semana a coleta é
+pulada (não há pregão), mas prata/ouro roda igual, porque é ela que leva o clima do
+fim de semana (DAG clima_diario, 06:00) para a silver, como o plano B faz hoje.
+
+Substitui, quando for ativada, dois gatilhos do Cloud Scheduler:
+  ciclo-ceasa-scheduler-trigger (14:00 seg-sex) e atualizar-prata-ouro-diario-trigger
+  (16:30 todo dia). Antes de despausar esta DAG, pausar esses gatilhos
+  (infra/alternar_scheduler.sh) para o job não rodar duas vezes.
 
 O caminho por evento (log sink -> Pub/Sub -> Eventarc -> Workflow verificador) continua
 existindo: quando a coleta escreve na bronze, o verificador pode atualizar a prata antes
@@ -12,16 +16,21 @@ conferindo o resultado, não importa quem atualizou.
 """
 from airflow import DAG
 from airflow.exceptions import AirflowFailException
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, ShortCircuitOperator
 from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
 
-from comum import JOB_CLIMA, JOB_COLETA, JOB_PRATA_OURO, PADRAO_DAG, PROJETO, REGIAO, consultar
+from comum import FUSO, JOB_COLETA, JOB_PRATA_OURO, PADRAO_DAG, PROJETO, REGIAO, consultar
 
 # --- Configuração ---
 SQL_DEFASAGEM = "consultas/silver/25_defasagem_cadeia_check.sql"
 SQL_FRESCOR = "consultas/silver/26_frescor_unificado_check.sql"
 # Espera máxima por job (o padrão do operador, 600 s, é curto para a coleta)
 TIMEOUT_JOB_S = 60 * 60
+
+
+def e_dia_util(data_interval_end, **_) -> bool:
+    """Falso no sábado e no domingo: pula só a coleta, o resto da DAG segue."""
+    return data_interval_end.in_timezone(FUSO).weekday() < 5
 
 
 def registrar_defasagem() -> dict:
@@ -46,8 +55,8 @@ def conferir_frescor() -> dict:
 
 with DAG(
     dag_id="ceasa_ingestao_diaria",
-    description="Coleta das CEASAs e clima, atualização prata/ouro e conferência da silver",
-    schedule="0 14 * * 1-5",
+    description="Coleta das CEASAs (dias úteis), atualização prata/ouro e conferência da silver",
+    schedule="0 14 * * *",
     tags=["ceasa", "ingestao", "batch"],
     **PADRAO_DAG,
 ) as dag:
@@ -56,12 +65,17 @@ with DAG(
         project_id=PROJETO, region=REGIAO, job_name=JOB_COLETA,
         timeout_seconds=TIMEOUT_JOB_S,
     )
-    clima = CloudRunExecuteJobOperator(
-        task_id="atualizar_clima",
-        project_id=PROJETO, region=REGIAO, job_name=JOB_CLIMA,
-        timeout_seconds=TIMEOUT_JOB_S,
+    dia_util = ShortCircuitOperator(
+        task_id="e_dia_util",
+        python_callable=e_dia_util,
+        # Pula só a tarefa seguinte (coleta); quem vem depois decide pela trigger_rule
+        ignore_downstream_trigger_rules=False,
     )
-    defasagem = PythonOperator(task_id="registrar_defasagem", python_callable=registrar_defasagem)
+    defasagem = PythonOperator(
+        task_id="registrar_defasagem",
+        python_callable=registrar_defasagem,
+        trigger_rule="none_failed",
+    )
     prata_ouro = CloudRunExecuteJobOperator(
         task_id="atualizar_prata_ouro",
         project_id=PROJETO, region=REGIAO, job_name=JOB_PRATA_OURO,
@@ -69,4 +83,4 @@ with DAG(
     )
     frescor = PythonOperator(task_id="conferir_frescor_silver", python_callable=conferir_frescor)
 
-    [coleta, clima] >> defasagem >> prata_ouro >> frescor
+    dia_util >> coleta >> defasagem >> prata_ouro >> frescor

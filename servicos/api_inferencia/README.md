@@ -51,7 +51,7 @@ Campos extras são aceitos e ignorados, então o payload completo do gerador pod
 ## 🧠 Decisões de projeto
 
 - **Consulta à previsão, não execução do modelo a cada evento.** O campeão (Chronos-2) precisa do histórico da série e de bastante memória. A previsão do dia já é gerada pelo job `treino-precos`, e a API só consulta, o que mantém a resposta em milissegundos.
-- **Cache em memória com TTL de 30 min.** São cerca de 1.700 linhas. Se o recarregamento falhar, a API mantém a última carga boa. Sem nenhuma carga, responde 503 e não inventa resposta.
+- **Cache em memória com TTL de 30 min.** São cerca de 5.000 linhas (119 séries × 3 modelos × 14 dias). Se o recarregamento falhar, a API mantém a última carga boa. Sem nenhuma carga, responde 503 e não inventa resposta.
 - **Endpoint em lote** para o Dataflow fazer uma chamada HTTP a cada várias mensagens.
 - **Serviço privado (IAM).** Só o Airflow (`airflow-orquestrador`), o Dataflow (`dataflow-streaming`) e o app (`app-precos`) têm `run.invoker`.
 - **Uma fonte para a previsão.** O app consulta a API em vez de ler o BigQuery direto. Quem consome a previsão não precisa conhecer as tabelas do MLOps nem a regra do campeão.

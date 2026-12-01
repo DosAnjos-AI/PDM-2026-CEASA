@@ -1,9 +1,12 @@
-"""Consultas ao BigQuery usadas pela aplicação.
+"""Dados usados pela aplicação: a previsão vem da API de inferência; o resto, do BigQuery.
 
 A aplicação só lê: tudo o que ela mostra foi gravado pelo pipeline (dataset mlops) ou vem das
-camadas silver/gold. Os resultados ficam em cache por 10 minutos.
+camadas silver/gold. A previsão de preço é pedida à api-inferencia (Cloud Run), que serve as
+previsões publicadas pelo MLOps; se a API não responder, o app lê a mesma view no BigQuery para
+não sair do ar. Os resultados ficam em cache por 10 minutos.
 """
 import json
+import logging
 import os
 from datetime import date
 
@@ -14,6 +17,11 @@ from google.cloud import bigquery
 import formato as f
 
 PROJETO = os.environ.get("PROJETO", "pdm-ceasa")
+URL_API = os.environ.get("API_INFERENCIA_URL", "https://api-inferencia-nyyrlqc3nq-uc.a.run.app")
+TIMEOUT_API_S = 60
+COLUNAS_PREVISAO = ["unique_id", "modelo", "ds", "horizonte", "yhat", "e_campeao", "ultima_semana", "gerado_em",
+                    "run_id"]
+log = logging.getLogger("app_precos")
 MLOPS = f"`{PROJETO}.mlops`"
 SILVER = f"`{PROJETO}.silver`"
 GOLD = f"`{PROJETO}.gold`"
@@ -107,12 +115,47 @@ def producao_atual() -> str:
     return "naive" if df.empty else df.iloc[0]["versao_id"]
 
 
+@st.cache_data(ttl=600, show_spinner="Buscando as previsões na API…")
+def _previsoes_da_api() -> pd.DataFrame:
+    """GET /previsao?modelos=todos na api-inferencia, com token de identidade da conta do app.
+
+    A API é privada (IAM): no Cloud Run o token vem da conta app-precos; localmente, do ADC.
+    Falha levanta exceção (e não fica em cache); quem chama decide o plano B.
+    """
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+    import requests
+
+    token = google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), URL_API)
+    resposta = requests.get(f"{URL_API}/previsao", params={"modelos": "todos"},
+                            headers={"Authorization": f"Bearer {token}"}, timeout=TIMEOUT_API_S)
+    resposta.raise_for_status()
+    corpo = resposta.json()
+    df = pd.DataFrame(corpo["previsoes"])
+    df["gerado_em"] = pd.to_datetime(corpo["gerado_em"], utc=True)
+    df["run_id"] = corpo["run_id"]
+    df["ds"] = pd.to_datetime(df["ds"])
+    df["ultima_semana"] = pd.to_datetime(df["ultima_semana"])
+    return df[COLUNAS_PREVISAO]
+
+
 def previsoes_atuais() -> pd.DataFrame:
-    df = _consultar(f"""
-        SELECT unique_id, modelo, ds, horizonte, yhat, e_campeao, ultima_semana, gerado_em, run_id
-        FROM {MLOPS}.previsoes_atuais
-    """)
-    return f.com_partes(df)
+    """Previsões publicadas (campeão e modelos de comparação).
+
+    Vêm da API de inferência; se ela falhar, da view mlops.previsoes_atuais no BigQuery.
+    A origem fica em df.attrs["fonte"] para a página mostrar.
+    """
+    try:
+        df, fonte = _previsoes_da_api(), "api"
+    except Exception as erro:  # noqa: BLE001 - qualquer falha da API cai no BigQuery
+        log.warning("API de inferência indisponível (%r); lendo as previsões do BigQuery", erro)
+        df, fonte = _consultar(f"""
+            SELECT unique_id, modelo, ds, horizonte, yhat, e_campeao, ultima_semana, gerado_em, run_id
+            FROM {MLOPS}.previsoes_atuais
+        """), "bigquery"
+    df = f.com_partes(df)
+    df.attrs["fonte"] = fonte
+    return df
 
 
 def historico(unique_id: str, cfg: dict) -> pd.DataFrame:

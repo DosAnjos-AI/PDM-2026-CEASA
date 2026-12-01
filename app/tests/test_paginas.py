@@ -15,6 +15,7 @@ PAGINAS = Path(__file__).resolve().parents[1] / "paginas"
 def sem_bigquery(monkeypatch):
     monkeypatch.setattr(dados, "_consultar", bigquery_falso.consultar)
     monkeypatch.setattr(dados, "_consultar_ao_vivo", bigquery_falso.consultar)
+    monkeypatch.setattr(dados, "_previsoes_da_api", lambda: bigquery_falso.PREVISOES.copy())
 
     def proibido():
         raise AssertionError("a página tentou acessar o BigQuery de verdade")
@@ -129,3 +130,18 @@ def test_tempo_real_sem_eventos_orienta_a_disparar_a_dag(monkeypatch):
                         lambda sql, **p: vazio if "cotacoes_enriquecidas" in sql else original(sql, **p))
     at = abrir("tempo_real")
     assert any("streaming_ponta_a_ponta" in i.value for i in at.info)
+
+
+def test_previsoes_vem_da_api():
+    legendas = " ".join(c.value for c in abrir("previsoes").caption)
+    assert "servidas pela API de inferência" in legendas
+
+
+def test_previsoes_cai_no_bigquery_se_a_api_falhar(monkeypatch):
+    def api_fora():
+        raise ConnectionError("api fora do ar")
+    monkeypatch.setattr(dados, "_previsoes_da_api", api_fora)
+    at = abrir("previsoes")
+    legendas = " ".join(c.value for c in at.caption)
+    assert "lidas direto do BigQuery" in legendas
+    assert "Tomate longa vida" in " ".join(h.value for h in at.html)   # a página continua completa

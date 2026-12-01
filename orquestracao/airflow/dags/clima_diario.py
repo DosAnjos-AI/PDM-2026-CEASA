@@ -8,9 +8,10 @@ A ida do clima para a silver acontece na prata/ouro da DAG ceasa_ingestao_diaria
 (14:00 todo dia), como o plano B das 16:30 faz hoje.
 """
 from airflow import DAG
+from airflow.operators.python import ShortCircuitOperator
 from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
 
-from comum import JOB_CLIMA, PADRAO_DAG, PROJETO, REGIAO
+from comum import JOB_CLIMA, PADRAO_DAG, PROJETO, REGIAO, no_horario
 
 # --- Configuração ---
 TIMEOUT_JOB_S = 30 * 60
@@ -22,8 +23,11 @@ with DAG(
     tags=["ceasa", "ingestao", "batch"],
     **PADRAO_DAG,
 ) as dag:
-    CloudRunExecuteJobOperator(
+    horario = ShortCircuitOperator(task_id="no_horario", python_callable=no_horario)
+    clima = CloudRunExecuteJobOperator(
         task_id="atualizar_clima",
         project_id=PROJETO, region=REGIAO, job_name=JOB_CLIMA,
         timeout_seconds=TIMEOUT_JOB_S,
     )
+
+    horario >> clima

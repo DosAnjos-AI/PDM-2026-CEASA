@@ -17,6 +17,9 @@ x-airflow-comum: &airflow-comum
     AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Sao_Paulo
     AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: America/Sao_Paulo
     CEASA_SQL_DIR: /opt/airflow/sql
+    # Conexao usada pelos operadores e hooks do Google (Cloud Run, Pub/Sub). Sem chave:
+    # autentica pela credencial do ambiente (conta da VM ou ADC do notebook).
+    AIRFLOW_CONN_GOOGLE_CLOUD_DEFAULT: '{"conn_type": "google_cloud_platform", "extra": {"project": "pdm-ceasa"}}'
   volumes:
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs

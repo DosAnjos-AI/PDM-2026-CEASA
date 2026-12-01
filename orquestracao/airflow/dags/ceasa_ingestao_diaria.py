@@ -19,7 +19,7 @@ from airflow.exceptions import AirflowFailException
 from airflow.operators.python import PythonOperator, ShortCircuitOperator
 from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
 
-from comum import FUSO, JOB_COLETA, JOB_PRATA_OURO, PADRAO_DAG, PROJETO, REGIAO, consultar
+from comum import FUSO, JOB_COLETA, JOB_PRATA_OURO, PADRAO_DAG, PROJETO, REGIAO, consultar, no_horario
 
 # --- Configuração ---
 SQL_DEFASAGEM = "consultas/silver/25_defasagem_cadeia_check.sql"
@@ -65,6 +65,7 @@ with DAG(
         project_id=PROJETO, region=REGIAO, job_name=JOB_COLETA,
         timeout_seconds=TIMEOUT_JOB_S,
     )
+    horario = ShortCircuitOperator(task_id="no_horario", python_callable=no_horario)
     dia_util = ShortCircuitOperator(
         task_id="e_dia_util",
         python_callable=e_dia_util,
@@ -83,4 +84,4 @@ with DAG(
     )
     frescor = PythonOperator(task_id="conferir_frescor_silver", python_callable=conferir_frescor)
 
-    dia_util >> coleta >> defasagem >> prata_ouro >> frescor
+    horario >> dia_util >> coleta >> defasagem >> prata_ouro >> frescor

@@ -18,6 +18,8 @@ REGIAO = os.environ.get("CEASA_REGIAO", "us-central1")
 FUSO = pendulum.timezone(os.environ.get("CEASA_FUSO", "America/Sao_Paulo"))
 SQL_DIR = Path(os.environ.get("CEASA_SQL_DIR", "/opt/airflow/sql"))
 EMAIL_ALERTA = os.environ.get("CEASA_EMAIL_ALERTA", "")
+# Execução agendada que começa com mais atraso que isso é pulada (ver no_horario)
+TOLERANCIA_ATRASO = timedelta(hours=int(os.environ.get("CEASA_TOLERANCIA_ATRASO_H", "1")))
 
 # Cloud Run Jobs já implantados (nomes conferidos no GCP em 2026-11-27)
 JOB_COLETA = "ciclo-ceasa"
@@ -57,6 +59,22 @@ def consultar(caminho_relativo: str) -> list[dict]:
     linhas = [dict(linha) for linha in cliente.query(ler_sql(caminho_relativo)).result()]
     log.info("%s devolveu %d linha(s): %s", caminho_relativo, len(linhas), linhas)
     return linhas
+
+
+def no_horario(dag_run, data_interval_end, **_) -> bool:
+    """Trava contra disparo fora de hora. Falso pula a DAG inteira (ShortCircuit).
+
+    Ao despausar uma DAG, ou quando a VM volta depois de ficar fora do ar, o Airflow
+    cria na hora a execução do último horário perdido. Sem esta trava, despausar a
+    DAG de treino numa quarta retreinaria o modelo pela terça anterior. Execução
+    manual sempre passa; agendada só passa se começar até TOLERANCIA_ATRASO depois
+    do horário previsto (data_interval_end é o horário em que ela deveria rodar).
+    """
+    if dag_run.run_type != "scheduled":
+        return True
+    atraso = pendulum.now("UTC") - data_interval_end
+    log.info("Execução agendada para %s, atraso de %s (tolerância %s)", data_interval_end, atraso, TOLERANCIA_ATRASO)
+    return atraso <= TOLERANCIA_ATRASO
 
 
 def avisar_falha(contexto: dict) -> None:

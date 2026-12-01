@@ -10,10 +10,10 @@ Workflow inferencia-diaria).
 """
 from airflow import DAG
 from airflow.exceptions import AirflowFailException
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, ShortCircuitOperator
 from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
 
-from comum import JOB_TREINO, PADRAO_DAG, PROJETO, REGIAO, consultar
+from comum import JOB_TREINO, PADRAO_DAG, PROJETO, REGIAO, consultar, no_horario
 
 # --- Configuração ---
 SQL_EXECUCOES = "consultas/metricas/05_execucoes_mlops_check.sql"
@@ -40,6 +40,7 @@ with DAG(
     tags=["ceasa", "mlops", "batch"],
     **PADRAO_DAG,
 ) as dag:
+    horario = ShortCircuitOperator(task_id="no_horario", python_callable=no_horario)
     treinar = CloudRunExecuteJobOperator(
         task_id="treinar_modelos",
         project_id=PROJETO, region=REGIAO, job_name=JOB_TREINO,
@@ -47,4 +48,4 @@ with DAG(
     )
     conferir = PythonOperator(task_id="conferir_registro_mlops", python_callable=conferir_registro)
 
-    treinar >> conferir
+    horario >> treinar >> conferir

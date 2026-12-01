@@ -10,7 +10,7 @@
 -- ==============================================================================
 
 -- --- Variaveis ---
-DECLARE tamanho_amostra INT64 DEFAULT 20;
+DECLARE tamanho_amostra INT64 DEFAULT 200;  -- teto; a DAG usa as N primeiras (parametro quantidade)
 DECLARE janela_dias INT64 DEFAULT 30;
 
 SELECT

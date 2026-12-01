@@ -30,13 +30,25 @@ MAX_HORAS_SEM_INFERENCIA = 4 * 24
 MAX_HORAS_SEM_TREINO = 8 * 24
 
 
-def checar_http(url_base: str, caminho: str) -> None:
-    """Falha se o serviço não responder 200. URL vazia = serviço ainda não implantado."""
+def token_de_identidade(audiencia: str) -> str:
+    """Token OIDC da conta do Airflow para chamar um Cloud Run privado (IAM)."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    return google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), audiencia)
+
+
+def checar_http(url_base: str, caminho: str, autenticado: bool = False) -> None:
+    """Falha se o serviço não responder 200. URL vazia = serviço ainda não implantado.
+
+    autenticado=True envia token de identidade (serviço com --no-allow-unauthenticated).
+    """
     if not url_base:
         raise AirflowSkipException("URL não configurada: serviço ainda não implantado.")
     url = url_base.rstrip("/") + caminho
+    cabecalhos = {"Authorization": f"Bearer {token_de_identidade(url_base)}"} if autenticado else {}
     try:
-        resposta = requests.get(url, timeout=TIMEOUT_HTTP_S)
+        resposta = requests.get(url, headers=cabecalhos, timeout=TIMEOUT_HTTP_S)
     except requests.RequestException as erro:
         raise AirflowFailException(f"{url} não respondeu: {erro}") from erro
     if resposta.status_code != 200:
@@ -99,7 +111,7 @@ with DAG(
     PythonOperator(task_id="http_app_precos", python_callable=checar_http,
                    op_args=[URL_APP_PRECOS, CAMINHO_SAUDE_APP])
     PythonOperator(task_id="http_api_inferencia", python_callable=checar_http,
-                   op_args=[URL_API_INFERENCIA, CAMINHO_SAUDE_API])
+                   op_args=[URL_API_INFERENCIA, CAMINHO_SAUDE_API], op_kwargs={"autenticado": True})
     PythonOperator(task_id="status_cloud_run_jobs", python_callable=checar_jobs)
     PythonOperator(task_id="frescor_silver", python_callable=checar_frescor)
     PythonOperator(task_id="execucoes_mlops", python_callable=checar_mlops)

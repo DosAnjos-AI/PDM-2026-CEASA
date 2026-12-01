@@ -94,8 +94,40 @@ PRODUCAO = pd.DataFrame([{"em": pd.Timestamp("2026-10-21 15:25", tz="UTC"), "ver
                           "motivo": "Chronos2 definido pela equipe"}])
 
 
+_AGORA = pd.Timestamp.now(tz="UTC")
+EVENTOS = pd.DataFrame({
+    "evento_id": ["a", "b", "c", "d"],
+    "processado_em": [_AGORA - pd.Timedelta(seconds=s) for s in (5, 20, 40, 60)],
+    "publicado_em": [_AGORA - pd.Timedelta(seconds=s) for s in (11, 26, 46, 66)],
+    "ceasa": ["GO", "GO", "MS", "MS"],
+    "produto": ["tomate_longa_vida", "chuchu", "tomate_longa_vida", "chuchu"],
+    "preco_comum": [9.0, 3.0, 4.0, 2.5],
+    "preco_previsto": [6.0, 3.1, 5.5, None],
+    "desvio_pct": [50.0, -3.2, -27.3, None],
+    "score": [3.333, 0.213, 1.82, None],
+    "classe": ["ACIMA_DO_ESPERADO", "NORMAL", "ABAIXO_DO_ESPERADO", "SEM_PREVISAO"],
+    "anomalia_injetada": [True, False, True, False],
+    "latencia_ms": [6000.0, 6200.0, 5800.0, 6100.0],
+    "latencia_api_ms": [21.0, 21.0, 30.0, 30.0],
+    "modelo": ["Chronos2", "Chronos2", "Chronos2", None],
+})
+REJEITADOS = pd.DataFrame({"etapa": ["validacao"], "motivo": ["evento_invalido"], "eventos": [1]})
+ALERTAS = pd.DataFrame({
+    "ceasa": ["GO", "MS"], "produto": ["tomate_longa_vida", "tomate_longa_vida"],
+    "situacao": ["ALERTA_ALTA", "ALERTA_BAIXA"], "eventos": [1, 1], "preco_medio": [9.0, 4.0],
+    "preco_previsto": [6.0, 5.5], "desvio_medio_pct": [50.0, -27.3], "score_maximo": [3.333, 1.82],
+    "ultimo_evento_em": [_AGORA, _AGORA],
+})
+
+
 def consultar(sql: str, **params) -> pd.DataFrame:
     s = " ".join(sql.split())
+    if "cotacoes_enriquecidas" in s:
+        return EVENTOS
+    if "cotacoes_rejeitadas" in s:
+        return REJEITADOS
+    if "alertas_preco_diario" in s:
+        return ALERTAS
     if "previsoes_cv" in s:
         if "DISTINCT cutoff" in s:
             return pd.DataFrame({"cutoff": sorted(CV["cutoff"].unique())})

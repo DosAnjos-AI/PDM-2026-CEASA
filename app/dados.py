@@ -15,6 +15,8 @@ import formato as f
 
 PROJETO = os.environ.get("PROJETO", "pdm-ceasa")
 MLOPS = f"`{PROJETO}.mlops`"
+SILVER = f"`{PROJETO}.silver`"
+GOLD = f"`{PROJETO}.gold`"
 FUSO = "America/Sao_Paulo"
 
 _TIPOS = {str: "STRING", int: "INT64", float: "FLOAT64", date: "DATE"}
@@ -25,8 +27,8 @@ def _cliente() -> bigquery.Client:
     return bigquery.Client(project=PROJETO)
 
 
-@st.cache_data(ttl=600, show_spinner="Consultando o BigQuery…")
-def _consultar(sql: str, **params) -> pd.DataFrame:
+def _executar(sql: str, **params) -> pd.DataFrame:
+    """Roda a consulta no BigQuery (sem cache; quem chama decide o tempo de cache)."""
     job_cfg = bigquery.QueryJobConfig(
         query_parameters=[bigquery.ScalarQueryParameter(k, _TIPOS[type(v)], v) for k, v in params.items()]
     )
@@ -36,6 +38,17 @@ def _consultar(sql: str, **params) -> pd.DataFrame:
         if str(df[coluna].dtype) == "dbdate":
             df[coluna] = pd.to_datetime(df[coluna])
     return df
+
+
+@st.cache_data(ttl=600, show_spinner="Consultando o BigQuery…")
+def _consultar(sql: str, **params) -> pd.DataFrame:
+    return _executar(sql, **params)
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def _consultar_ao_vivo(sql: str, **params) -> pd.DataFrame:
+    """Cache de 5 s: a página de tempo real precisa ver o evento que acabou de chegar."""
+    return _executar(sql, **params)
 
 
 def ultima_execucao() -> pd.Series | None:
@@ -226,3 +239,39 @@ def versoes() -> pd.DataFrame:
 
 def historico_producao() -> pd.DataFrame:
     return _consultar(f"SELECT em, versao_id, tipo, motivo FROM {MLOPS}.producao ORDER BY em DESC")
+
+
+# --- Tempo real: resultado do pipeline de streaming (Pub/Sub -> Dataflow -> API -> BigQuery) ---
+
+def eventos_recentes(minutos: int) -> pd.DataFrame:
+    """Eventos classificados nos últimos `minutos`, um por evento_id (o Pub/Sub pode repetir)."""
+    return _consultar_ao_vivo(f"""
+        SELECT evento_id, processado_em, publicado_em, ceasa, produto, preco_comum, preco_previsto,
+               desvio_pct, score, classe, anomalia_injetada, latencia_ms, latencia_api_ms, modelo
+        FROM {SILVER}.cotacoes_enriquecidas
+        WHERE processado_em > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @minutos MINUTE)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY evento_id ORDER BY processado_em) = 1
+        ORDER BY processado_em DESC
+        LIMIT 1000
+    """, minutos=minutos)
+
+
+def rejeitados_recentes(minutos: int) -> pd.DataFrame:
+    return _consultar_ao_vivo(f"""
+        SELECT etapa, motivo, COUNT(*) AS eventos
+        FROM {SILVER}.cotacoes_rejeitadas
+        WHERE recebido_em > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @minutos MINUTE)
+        GROUP BY etapa, motivo
+    """, minutos=minutos)
+
+
+def alertas_do_dia() -> pd.DataFrame:
+    """Séries com alerta hoje na gold (alertas_preco_diario), do maior score para o menor."""
+    return _consultar_ao_vivo(f"""
+        SELECT ceasa, produto, situacao, eventos, preco_medio, preco_previsto, desvio_medio_pct,
+               score_maximo, ultimo_evento_em
+        FROM {GOLD}.alertas_preco_diario
+        WHERE data = CURRENT_DATE('{FUSO}') AND situacao IN ('ALERTA_ALTA', 'ALERTA_BAIXA')
+        ORDER BY score_maximo DESC
+        LIMIT 30
+    """)

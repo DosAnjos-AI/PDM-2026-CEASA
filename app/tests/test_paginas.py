@@ -14,6 +14,7 @@ PAGINAS = Path(__file__).resolve().parents[1] / "paginas"
 @pytest.fixture(autouse=True)
 def sem_bigquery(monkeypatch):
     monkeypatch.setattr(dados, "_consultar", bigquery_falso.consultar)
+    monkeypatch.setattr(dados, "_consultar_ao_vivo", bigquery_falso.consultar)
 
     def proibido():
         raise AssertionError("a página tentou acessar o BigQuery de verdade")
@@ -30,7 +31,7 @@ def abrir(pagina: str, **estado) -> AppTest:
     return at
 
 
-@pytest.mark.parametrize("pagina", ["previsoes", "validacao", "modelos", "bastidores"])
+@pytest.mark.parametrize("pagina", ["previsoes", "tempo_real", "validacao", "modelos", "bastidores"])
 def test_pagina_abre_sem_erro(pagina):
     abrir(pagina)
 
@@ -108,3 +109,23 @@ def test_comparacao_mostra_o_mapa_por_ceasa():
 def test_bastidores_mostra_o_modelo_em_producao():
     metricas = {m.label: m.value for m in abrir("bastidores").metric}
     assert metricas["Versão em produção"] == "Chronos2 em tudo"
+
+
+def test_tempo_real_mostra_contagem_por_classe_e_alertas(monkeypatch):
+    at = abrir("tempo_real")
+    metricas = {m.label: m.value for m in at.metric}
+    assert metricas["Eventos classificados"] == "4"
+    assert metricas["Acima do esperado"] == "1"
+    assert metricas["Abaixo do esperado"] == "1"
+    assert metricas["Rejeitados"] == "1"
+    assert len(at.dataframe) == 2          # últimos eventos e alertas da gold
+    assert any("rejeitado" in w.value for w in at.warning)
+
+
+def test_tempo_real_sem_eventos_orienta_a_disparar_a_dag(monkeypatch):
+    vazio = bigquery_falso.EVENTOS.iloc[0:0]
+    original = bigquery_falso.consultar
+    monkeypatch.setattr(dados, "_consultar_ao_vivo",
+                        lambda sql, **p: vazio if "cotacoes_enriquecidas" in sql else original(sql, **p))
+    at = abrir("tempo_real")
+    assert any("streaming_ponta_a_ponta" in i.value for i in at.info)

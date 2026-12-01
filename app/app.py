@@ -11,6 +11,7 @@ estilo.aplicar()
 
 paginas = st.navigation([
     st.Page("paginas/previsoes.py", title="Previsões", icon=":material/trending_up:", default=True),
+    st.Page("paginas/tempo_real.py", title="Eventos em tempo real", icon=":material/bolt:"),
     st.Page("paginas/validacao.py", title="O modelo acertou?", icon=":material/fact_check:"),
     st.Page("paginas/modelos.py", title="Comparação de modelos", icon=":material/leaderboard:"),
     st.Page("paginas/bastidores.py", title="Bastidores do MLOps", icon=":material/settings:"),

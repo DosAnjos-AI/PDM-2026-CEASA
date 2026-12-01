@@ -34,7 +34,6 @@ flowchart LR
     subgraph ML["3 · MLOps"]
         SI -- log sink → Pub/Sub → Eventarc --> JT["Job treino-precos<br/>(prever · treinar + campeão)"]
         JT --> PV[("mlops.previsoes")]
-        PV --> APP["app-precos<br/>(Streamlit)"]
     end
 
     subgraph RT["4 · Tempo real"]
@@ -45,6 +44,10 @@ flowchart LR
         DF --> RJ[("silver.cotacoes_rejeitadas")]
         SE --> AL[("gold.alertas_preco_diario")]
     end
+
+    APP["app-precos (Streamlit)<br/>Previsões · Eventos em tempo real"]
+    API -- "GET /previsao" --> APP
+    SE -. "página de tempo real" .-> APP
 
     DAGB -. dispara .-> JC & JCL & JPO & JT
     DAGT -. publica .-> PS
@@ -57,8 +60,9 @@ Fluxograma completo com o estado de cada peça: [`docs/arquitetura/fluxograma_pi
 |---|---|---|
 | **Batch** | Cloud Run Jobs `ciclo-ceasa`, `clima-diario`; BigQuery `bronze` | [`ingestao/`](ingestao), [`entrypoint.sh`](entrypoint.sh) |
 | **Eventos + medallion** | Log sink, Pub/Sub (+ DLQ), Eventarc, Cloud Workflows, job de prata/ouro; `silver`, `gold` | [`pipelines/`](pipelines), [`sql/`](sql) |
-| **MLOps** | Job `treino-precos` (champion–challenger, Chronos-2), `mlops.*`, app Streamlit | [`mlops/`](mlops), [`app/`](app) |
-| **ML Serving** | Cloud Run Service `api-inferencia` (privado, IAM) | [`servicos/api_inferencia/`](servicos/api_inferencia) |
+| **MLOps** | Job `treino-precos` (champion–challenger, Chronos-2), `mlops.*` | [`mlops/`](mlops) |
+| **ML Serving** | Cloud Run Service `api-inferencia` (privado, IAM): classifica eventos (`POST /prever/lote`) e serve a previsão de preço (`GET /previsao`, `GET /series`) | [`servicos/api_inferencia/`](servicos/api_inferencia) |
+| **Frontend** | Cloud Run Service `app-precos` (Streamlit): previsões **vindas da API** e página **Eventos em tempo real** (resultado do streaming) | [`app/`](app) |
 | **Streaming** | Pub/Sub `cotacoes-eventos`, Dataflow `cotacoes-streaming` (Apache Beam) | [`pipelines/streaming/`](pipelines/streaming) |
 | **Orquestração** | Airflow 2.10 na VM `airflow-ceasa`, 6 DAGs | [`orquestracao/airflow/`](orquestracao/airflow) |
 | **Alertas** | Cloud Monitoring (4 políticas) + `saude_servicos` | [`mlops/infra/alertas.py`](mlops/infra/alertas.py) |
@@ -70,6 +74,9 @@ Fluxograma completo com o estado de cada peça: [`docs/arquitetura/fluxograma_pi
 3. A **API** compara o preço com a previsão do modelo campeão para a mesma série e dia e devolve `preco_previsto`, `desvio_pct`, `score` e `classe` (`ACIMA_DO_ESPERADO`, `NORMAL`, `ABAIXO_DO_ESPERADO` ou `SEM_PREVISAO`).
 4. O resultado é **anexado ao evento** e gravado em `silver.cotacoes_enriquecidas`. Toda falha vai para `silver.cotacoes_rejeitadas` com o motivo. A view `gold.alertas_preco_diario` resume os alertas por CEASA e produto.
 5. A DAG espera os eventos chegarem e **confere**: faltantes, rejeitados e detecção das anomalias.
+6. A página **Eventos em tempo real** do `app-precos` mostra os eventos classificados segundos depois, atualizando a cada 5 s.
+
+Documentação do pipeline: [`pipelines/streaming/README.md`](pipelines/streaming/README.md).
 
 ### 📈 Desempenho medido (01/12/2026)
 
@@ -86,6 +93,7 @@ Fluxograma completo com o estado de cada peça: [`docs/arquitetura/fluxograma_pi
 
 - **Airflow numa VM** (e2-medium + Docker Compose, LocalExecutor), seguindo o padrão recomendado na disciplina. Entrega a mesma orquestração do Cloud Composer por cerca de 10× menos, e as DAGs migrariam sem reescrita.
 - **Eventos por Eventarc, horários pelo Airflow.** O que reage a dado novo é serverless e imediato; o Airflow cuida do agendamento, da conferência e da vigilância, sem ficar no caminho de cada evento.
+- **Uma API para a previsão.** A `api-inferencia` classifica os eventos do streaming e também **serve a previsão de preço** ao app (`GET /previsao`). Quem consome não precisa conhecer as tabelas do MLOps nem a regra do campeão. Se a API cair, o app lê a mesma view no BigQuery e não sai do ar.
 - **A API consulta a previsão em vez de rodar o modelo a cada evento.** O Chronos-2 é pesado; a previsão diária já existe, então a resposta fica em milissegundos.
 - **Chamadas em lote**: uma requisição HTTP para cada várias mensagens.
 - **Nada se perde em silêncio**: dead letter com o motivo, deduplicação por `evento_id` na gold e uma trava contra disparo fora de hora nas DAGs.
@@ -97,11 +105,26 @@ Fluxograma completo com o estado de cada peça: [`docs/arquitetura/fluxograma_pi
 # 1. subir o streaming (~5 min até o worker ficar pronto)
 bash pipelines/streaming/executar.sh iniciar
 # 2. no Airflow (túnel IAP: ver orquestracao/airflow/README.md), disparar streaming_ponta_a_ponta
-# 3. conferir no BigQuery
+# 3. ver os eventos chegando: app-precos -> "Eventos em tempo real"
+#    https://app-precos-nyyrlqc3nq-uc.a.run.app
+#    ou conferir no BigQuery
 bq query --use_legacy_sql=false < sql/consultas/silver/28_cotacoes_enriquecidas_check.sql
 # 4. desligar
 bash pipelines/streaming/executar.sh parar
 ```
+
+### 🌿 Branches
+
+O `master` é a versão integrada, a que está no ar. Cada função é desenvolvida na sua branch e chega ao `master` por pull request:
+
+| Branch | Função |
+|---|---|
+| `coleta-outras-ceasas` | Coleta das 5 CEASAs |
+| `dosAnjos` | Camadas prata/ouro, clima e cadeia por evento |
+| `mlops-previsao-precos` | Treino, campeão, inferência diária e app |
+| `api-inferencia` | API de inferência |
+| `streaming-dataflow` | Pipeline de streaming |
+| `orquestracao-airflow` | Airflow e DAGs |
 
 ---
 

@@ -1,0 +1,13 @@
+# Envia ao Cloud Build só o que a imagem da API usa. Substitui o .gcloudignore da raiz
+# (que serve ao build de pipelines/) apenas neste build, via --ignore-file.
+/*
+!/servicos/
+/servicos/*
+!/servicos/api_inferencia/
+/servicos/api_inferencia/tests/
+**/__pycache__/
+!/sql/
+/sql/*
+!/sql/consultas/
+/sql/consultas/*
+!/sql/consultas/metricas/

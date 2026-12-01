@@ -1,0 +1,9 @@
+# Build da imagem da API com contexto na raiz do repositório.
+# Disparado por deploy.sh:
+#   gcloud builds submit . --config servicos/api_inferencia/cloudbuild.yaml \
+#     --ignore-file servicos/api_inferencia/.gcloudignore-build --substitutions _IMAGEM=...
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "servicos/api_inferencia/Dockerfile", "-t", "${_IMAGEM}", "."]
+images:
+  - "${_IMAGEM}"

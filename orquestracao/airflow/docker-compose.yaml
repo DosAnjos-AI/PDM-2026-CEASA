@@ -1,0 +1,80 @@
+# Airflow do projeto CEASA: LocalExecutor + Postgres, para notebook ou para a VM.
+# Uso (a partir desta pasta):
+#   cp .env.exemplo .env      # ajustar AIRFLOW_UID e, no notebook, GCLOUD_CONFIG_DIR
+#   docker compose up airflow-init
+#   docker compose up -d
+#   painel em http://localhost:8080 (usuario e senha definidos no .env)
+# As DAGs nascem pausadas (is_paused_upon_creation): subir o Airflow nao dispara nada.
+
+x-airflow-comum: &airflow-comum
+  image: apache/airflow:2.10.5-python3.11
+  env_file: .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Sao_Paulo
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: America/Sao_Paulo
+    CEASA_SQL_DIR: /opt/airflow/sql
+    # Conexao usada pelos operadores e hooks do Google (Cloud Run, Pub/Sub). Sem chave:
+    # autentica pela credencial do ambiente (conta da VM ou ADC do notebook).
+    AIRFLOW_CONN_GOOGLE_CLOUD_DEFAULT: '{"conn_type": "google_cloud_platform", "extra": {"project": "pdm-ceasa"}}'
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    # SQL do repositorio, fonte da verdade das consultas, somente leitura
+    - ../../sql:/opt/airflow/sql:ro
+    # Credencial do gcloud (ADC) no notebook. Na VM a pasta fica vazia e o cliente
+    # usa a conta de servico da propria VM pelo metadata server.
+    - ${GCLOUD_CONFIG_DIR:-./sem-gcloud}:/home/airflow/.config/gcloud:ro
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+    restart: always
+
+  airflow-init:
+    <<: *airflow-comum
+    # Mantem o entrypoint oficial da imagem: e ele que registra o AIRFLOW_UID como
+    # usuario do conteiner (sem isso o Airflow aborta com "user has no username").
+    # Idempotente: migrate e seguro de repetir; usuario ja existente nao e erro
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        (airflow users list | grep -qw "$${AIRFLOW_ADMIN_USUARIO}" ||
+         airflow users create --role Admin --username "$${AIRFLOW_ADMIN_USUARIO}" \
+           --password "$${AIRFLOW_ADMIN_SENHA}" --firstname Admin --lastname CEASA \
+           --email admin@exemplo.invalid)
+
+  airflow-webserver:
+    <<: *airflow-comum
+    command: webserver
+    # Porta presa ao localhost: na VM o acesso e por tunel SSH via IAP, nunca exposta
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: always
+
+  airflow-scheduler:
+    <<: *airflow-comum
+    command: scheduler
+    restart: always
+
+volumes:
+  postgres-db:

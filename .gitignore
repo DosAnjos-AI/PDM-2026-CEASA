@@ -3,3 +3,12 @@
 *.pem
 *.key
 credentials*.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# saida dos scripts de coleta (ingestao/*.py)
+cotacoes/
+cotacoes_*/

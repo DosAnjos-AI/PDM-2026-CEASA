@@ -1,17 +1,111 @@
 # PDM-2026-CEASA
 
-Trabalho 1 da disciplina **PDM_BIA (Processamento de Dados Massivos)**: pipeline
-de dados e previsão de preços de hortifruti a partir das cotações da
-CEASA-GO, inteiramente construído sobre o Google Cloud Platform (BigQuery +
-BigQuery ML + Cloud Storage).
+Disciplina **PDM_BIA (Processamento de Dados Massivos)**. Pipeline de dados, MLOps e
+inferência em tempo real sobre as cotações de hortifrúti de 5 CEASAs (GO, SC, MS, MG e ES),
+inteiramente no Google Cloud Platform e orquestrado por Apache Airflow.
 
-O objetivo do trabalho não é só treinar um modelo, mas demonstrar o efeito de
-cada etapa de tratamento de dado sobre a qualidade da previsão: os mesmos três
-tipos de modelo (regressão linear, árvore boosted, série temporal ARIMA) são
-treinados três vezes — sobre o dado cru, sobre o dado tratado e sobre o dado
-agregado — e comparados lado a lado.
+> 📌 **Trabalho Final:** solução de ponta a ponta integrando **Batch** (Trabalho 1),
+> **Streaming** (Trabalho 2), **ML Serving** (API no Cloud Run) e **Orquestração** (Airflow).
+> As seções a partir de [Arquitetura (Trabalho 1)](#arquitetura-trabalho-1) documentam a base batch e medallion.
 
-## Arquitetura
+## 🏗️ Arquitetura de ponta a ponta
+
+```mermaid
+flowchart LR
+    subgraph ORQ["🛫 Orquestração: Airflow (VM airflow-ceasa)"]
+        DAGB["clima_diario · ceasa_ingestao_diaria<br/>mlops_treino_semanal"]
+        DAGS["saude_servicos (15 min)"]
+        DAGT["streaming_ponta_a_ponta<br/>gerador_eventos"]
+    end
+
+    subgraph BATCH["1 · Batch"]
+        SITES["Sites das 5 CEASAs"] --> JC["Job ciclo-ceasa"]
+        OM["Open-Meteo"] --> JCL["Job clima-diario"]
+        JC --> BR[("BRONZE")]
+        JCL --> BR
+    end
+
+    subgraph EVT["2 · Eventos + camadas"]
+        BR -- log sink → Pub/Sub → Eventarc --> WF["Workflow verificador"]
+        WF --> JPO["Job prata/ouro"]
+        JPO --> SI[("SILVER")] --> GO[("GOLD")]
+    end
+
+    subgraph ML["3 · MLOps"]
+        SI -- log sink → Pub/Sub → Eventarc --> JT["Job treino-precos<br/>(prever · treinar + campeão)"]
+        JT --> PV[("mlops.previsoes")]
+        PV --> APP["app-precos<br/>(Streamlit)"]
+    end
+
+    subgraph RT["4 · Tempo real"]
+        PS["Pub/Sub<br/>cotacoes-eventos"] --> DF["Dataflow<br/>cotacoes-streaming"]
+        DF -- "POST /prever/lote" --> API["api-inferencia<br/>(FastAPI · Cloud Run)"]
+        API -. "previsão do campeão" .- PV
+        DF --> SE[("silver.cotacoes_enriquecidas")]
+        DF --> RJ[("silver.cotacoes_rejeitadas")]
+        SE --> AL[("gold.alertas_preco_diario")]
+    end
+
+    DAGB -. dispara .-> JC & JCL & JPO & JT
+    DAGT -. publica .-> PS
+    DAGS -. vigia .-> API & APP & JT & SI
+```
+
+Fluxograma completo com o estado de cada peça: [`docs/arquitetura/fluxograma_pipeline.png`](docs/arquitetura/fluxograma_pipeline.png).
+
+| Bloco | Peças no GCP | Código |
+|---|---|---|
+| **Batch** | Cloud Run Jobs `ciclo-ceasa`, `clima-diario`; BigQuery `bronze` | [`ingestao/`](ingestao), [`entrypoint.sh`](entrypoint.sh) |
+| **Eventos + medallion** | Log sink, Pub/Sub (+ DLQ), Eventarc, Cloud Workflows, job de prata/ouro; `silver`, `gold` | [`pipelines/`](pipelines), [`sql/`](sql) |
+| **MLOps** | Job `treino-precos` (champion–challenger, Chronos-2), `mlops.*`, app Streamlit | [`mlops/`](mlops), [`app/`](app) |
+| **ML Serving** | Cloud Run Service `api-inferencia` (privado, IAM) | [`servicos/api_inferencia/`](servicos/api_inferencia) |
+| **Streaming** | Pub/Sub `cotacoes-eventos`, Dataflow `cotacoes-streaming` (Apache Beam) | [`pipelines/streaming/`](pipelines/streaming) |
+| **Orquestração** | Airflow 2.10 na VM `airflow-ceasa`, 6 DAGs | [`orquestracao/airflow/`](orquestracao/airflow) |
+| **Alertas** | Cloud Monitoring (4 políticas) + `saude_servicos` | [`mlops/infra/alertas.py`](mlops/infra/alertas.py) |
+
+### ⚡ Fluxo de tempo real enriquecido
+
+1. A DAG **`streaming_ponta_a_ponta`** confere a API e o job do Dataflow e publica N cotações do dia no Pub/Sub. Parte delas tem o preço distorcido de propósito (`anomalia_injetada`).
+2. O **Dataflow** valida o evento, agrupa em janelas de 10 s e lotes de até 100 e chama **`POST /prever/lote`**, com token de identidade, timeout e retentativa exponencial.
+3. A **API** compara o preço com a previsão do modelo campeão para a mesma série e dia e devolve `preco_previsto`, `desvio_pct`, `score` e `classe` (`ACIMA_DO_ESPERADO`, `NORMAL`, `ABAIXO_DO_ESPERADO` ou `SEM_PREVISAO`).
+4. O resultado é **anexado ao evento** e gravado em `silver.cotacoes_enriquecidas`. Toda falha vai para `silver.cotacoes_rejeitadas` com o motivo. A view `gold.alertas_preco_diario` resume os alertas por CEASA e produto.
+5. A DAG espera os eventos chegarem e **confere**: faltantes, rejeitados e detecção das anomalias.
+
+### 📈 Desempenho medido (01/12/2026)
+
+| Medida | Valor |
+|---|---|
+| Eventos publicados → enriquecidos | 150 → 150 (0 rejeitados, 0 duplicatas) |
+| Latência publicação → BigQuery (job aquecido) | p50 5,6 s, p95 7,1 s. O piso vem da janela de 10 s, que existe por eficiência. |
+| Chamada HTTP à API (lote) | p50 21 ms |
+| Processamento dentro da API | 1,6 ms por evento; lote de 100 em 5,6 ms |
+| Anomalias injetadas detectadas | 13/13 na execução da DAG (39/40 no total) |
+| DAG `streaming_ponta_a_ponta` do disparo ao fim | 44 s |
+
+### 🧭 Decisões de projeto
+
+- **Airflow numa VM** (e2-medium + Docker Compose, LocalExecutor), seguindo o padrão recomendado na disciplina. Entrega a mesma orquestração do Cloud Composer por cerca de 10× menos, e as DAGs migrariam sem reescrita.
+- **Eventos por Eventarc, horários pelo Airflow.** O que reage a dado novo é serverless e imediato; o Airflow cuida do agendamento, da conferência e da vigilância, sem ficar no caminho de cada evento.
+- **A API consulta a previsão em vez de rodar o modelo a cada evento.** O Chronos-2 é pesado; a previsão diária já existe, então a resposta fica em milissegundos.
+- **Chamadas em lote**: uma requisição HTTP para cada várias mensagens.
+- **Nada se perde em silêncio**: dead letter com o motivo, deduplicação por `evento_id` na gold e uma trava contra disparo fora de hora nas DAGs.
+- **Menor privilégio**: uma conta de serviço por componente, a API privada e o painel do Airflow acessível só por túnel IAP.
+
+### ▶️ Como demonstrar
+
+```bash
+# 1. subir o streaming (~5 min até o worker ficar pronto)
+bash pipelines/streaming/executar.sh iniciar
+# 2. no Airflow (túnel IAP: ver orquestracao/airflow/README.md), disparar streaming_ponta_a_ponta
+# 3. conferir no BigQuery
+bq query --use_legacy_sql=false < sql/consultas/silver/28_cotacoes_enriquecidas_check.sql
+# 4. desligar
+bash pipelines/streaming/executar.sh parar
+```
+
+---
+
+## Arquitetura (Trabalho 1)
 
 Arquitetura em camadas (medallion), com dois conjuntos auxiliares para
 comparação:
@@ -59,6 +153,9 @@ sql/
     gold/         conferência da Gold, avaliação, GLOBAL_EXPLAIN e inferência
     metricas/     previsões para o recorte de demo e conferência da tabela consolidada
 ingestao/
+  ceasa_scraper.py      coletor da CEASA-GO (PDFs do site)
+  ceasa_extrair.py      extrator da CEASA-GO (PDF -> CSV, com OCR)
+  scraping/             coletor + extrator de MS, SC, MG e ES, um por sede
   upload_historico.sh   sobe o CSV histórico para o bucket (GCS, não BigQuery)
   atualizar_clima.py    job diário da bronze de clima (Open-Meteo -> bronze.clima_historico)
   Dockerfile, requirements.txt   imagem do Cloud Run Job clima-diario
@@ -68,8 +165,22 @@ pipelines/
 scripts/
   metricas_demo*.py     calcula o bloco de métricas de demo em Python (lê o recorte local)
 docs/
+  ingestao/             como rodar: projeto GCP, Cloud Run Job, Scheduler e execução manual
+  coleta/               os sites, formatos e cuidados de cada CEASA
   bronze/, modelos/     documentação técnica de referência
+entrypoint.sh           o ciclo de ingestão inteiro (coleta, extração, upload e BigQuery)
+Dockerfile              imagem do ciclo, executada como Cloud Run Job
+mlops/                  pipeline de MLOps (treino, campeão, inferência) e infra de eventos/alertas
+app/                    aplicação Streamlit (app-precos)
+servicos/api_inferencia/  API REST de inferência (FastAPI, Cloud Run Service)
+pipelines/streaming/    pipeline Apache Beam (Dataflow): Pub/Sub -> API -> BigQuery
+orquestracao/airflow/   Airflow (docker compose) e as DAGs
+docs/arquitetura/       fluxograma da solução
 ```
+
+> Nota: `sql/consultas/bronze/` tem dois arquivos `05_` (`05_clima_historico_check.sql` e
+> `05_ceasa_check.sql`), vindos de branches paralelas. Eles foram mantidos porque os jobs
+> referenciam esses nomes.
 
 ## O que faz cada arquivo
 
@@ -78,6 +189,10 @@ docs/
 | Arquivo | O que faz |
 |---|---|
 | `01_bronze.sql` | `LOAD DATA OVERWRITE` de `pdm-ceasa.bronze.cotacoes` a partir de `gs://pdm-ceasa-dados/raw/*.csv`. 17 colunas, todas nullable; `codigo` fica STRING para preservar zero à esquerda; preços e pesos ficam NUMERIC. Sem tolerância a linha inválida. |
+| `02_ceasa_go.sql` a `06_ceasa_es.sql` | Uma tabela por sede (`bronze.ceasa_go`, `_ms`, `_sc`, `_mg`, `_es`): carrega o CSV da sede em `bronze.stg_ceasa_<uf>`, compara a impressão digital (hash) de cada boletim com a da tabela e aplica um `MERGE` só nos boletins novos ou alterados. Cria a tabela se não existir. |
+| `07_manifesto_brutos.sql` | `LOAD DATA OVERWRITE` de `bronze.manifesto_brutos`: a lista de todo arquivo bruto do bucket, para a conferência de duas vias. |
+
+Todos recebem o bucket por parâmetro (`--parameter='bucket:STRING:gs://<bucket>'`).
 
 ### `sql/construir_tabelas/silver/`
 
@@ -147,6 +262,8 @@ docs/
 | `03_inferencia_regressao_arvore.sql` | Idem para o modelo baseline de árvore |
 | `04_inferencia_serie_arima.sql` | `ML.FORECAST` do ARIMA baseline (horizon=4, replicado explicitamente) |
 | `05_clima_historico_check.sql` | Conferência de `bronze.clima_historico` após o job de clima: contagem por estado/fonte, chaves duplicadas, continuidade do calendário, nulos, faixa de valores, prova de que não há previsão em data já observada |
+| `05_ceasa_check.sql` | Conferência das tabelas por sede: tamanho e nulos, prova do `MERGE` e conferência de duas vias entre o bucket e o BigQuery |
+| `06_boletins_carregados.sql` | Lista os boletins já presentes em cada `bronze.ceasa_<uf>`; usada pelo `entrypoint.sh` para extrair só o que falta |
 
 ### `sql/consultas/silver/`
 
@@ -203,6 +320,10 @@ docs/
 
 | Arquivo | O que faz |
 |---|---|
+| `entrypoint.sh` | O ciclo de ingestão: coleta e extrai as cinco sedes, envia os CSVs e o manifesto ao bucket e roda `sql/construir_tabelas/` (Bronze, Silver e Gold). Idempotente; configurado por variáveis de ambiente (ver `docs/ingestao/ingestao.md`) |
+| `Dockerfile` | Imagem do ciclo (`google/cloud-sdk:slim` + poppler, tesseract e as bibliotecas Python), executada como Cloud Run Job |
+| `ingestao/ceasa_scraper.py`, `ingestao/ceasa_extrair.py` | Coletor e extrator da CEASA-GO (PDF, 5 layouts, OCR) |
+| `ingestao/scraping/ceasa_<uf>.py` | Coletor + extrator de MS, SC, MG e ES; `comum.py` e `scriptcase.py` são módulos de apoio |
 | `ingestao/upload_historico.sh` | Sobe o CSV histórico local para `gs://pdm-ceasa-dados/raw/`; idempotente; caminho de origem via `ARQUIVO_ORIGEM` (env) com default relativo ao repositório |
 | `scripts/metricas_demo.py` | Roda `02_previsoes_demo.sql`, lê o recorte local, casa previsão×observado, calcula MAE/MSE/RMSE e grava via `UPDATE` nas 6 linhas bronze/silver de `comparacao_modelos` |
 | `scripts/metricas_demo_gold.py` | Mesma lógica para as 6 linhas gold, casando pela convenção de período (semana/mês contém a data) |
@@ -319,16 +440,33 @@ O upload do build (contexto na raiz) é limitado a `pipelines/` e `sql/` pelo
 
 ## Como executar
 
+**O passo a passo completo está em [`docs/ingestao/ingestao.md`](docs/ingestao/ingestao.md)**,
+com cada etapa pelo console do GCP e pelo Cloud Shell: preparar o projeto
+(APIs, bucket, datasets), construir a imagem, criar o Cloud Run Job, fazer a
+carga inicial, conferir, agendar no Cloud Scheduler e rodar sem o Cloud Run.
+
+Resumo:
+
+| Etapa | Como roda | Frequência |
+|---|---|---|
+| Ingestão das cinco CEASAs + Bronze, Silver e Gold | Cloud Run Job `ciclo-ceasa` (`entrypoint.sh`), disparado pelo Cloud Scheduler | todo dia útil |
+| CSV histórico da GO (2010 em diante) | `ingestao/upload_historico.sh`, à mão | uma vez |
+| Treino dos modelos e métricas | `sql/modelo/` e `sql/construir_tabelas/metricas/`, à mão | só com intenção de retreinar |
+
 Todo `.sql` roda via CLI a partir da raiz do repositório:
 
 ```bash
-bq query --use_legacy_sql=false < caminho/do/arquivo.sql
+bq query --project_id=pdm-ceasa --use_legacy_sql=false < caminho/do/arquivo.sql
 ```
 
-Ordem de execução do pipeline:
+Os da Bronze (`sql/construir_tabelas/bronze/`) recebem também o bucket:
+`--parameter='bucket:STRING:gs://pdm-ceasa-dados'`.
 
-1. `ingestao/upload_historico.sh` — sobe o CSV para o bucket
-2. `sql/construir_tabelas/bronze/01_bronze.sql`
+Ordem de execução do pipeline (os passos 2 a 4 são o que o `entrypoint.sh`
+faz a cada execução, depois da coleta):
+
+1. `ingestao/upload_historico.sh` — sobe o CSV histórico para o bucket (uma vez)
+2. `sql/construir_tabelas/bronze/01_*.sql` a `07_*.sql`, em ordem numérica
 3. `sql/construir_tabelas/silver/01_*.sql` a `08_*.sql`, em ordem numérica
 4. `sql/construir_tabelas/gold/01_*.sql` a `05_*.sql`, em ordem numérica
 5. `sql/modelo/bronze/01_*.sql` a `05_*.sql`, em ordem

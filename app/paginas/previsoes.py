@@ -14,6 +14,9 @@ st.title("Previsões de preço")
 
 execucao = dados.ultima_execucao()
 prev = dados.previsoes_atuais()
+st.caption(":material/api: Previsões servidas pela API de inferência (Cloud Run)."
+           if prev.attrs.get("fonte") == "api" else
+           ":material/database: API de inferência indisponível: previsões lidas direto do BigQuery.")
 if execucao is None or prev.empty:
     st.info("Ainda não há previsões publicadas. Elas aparecem depois da primeira execução do pipeline.")
     st.stop()

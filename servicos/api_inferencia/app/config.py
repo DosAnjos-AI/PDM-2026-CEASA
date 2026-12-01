@@ -13,5 +13,5 @@ MAX_LOTE = int(os.environ.get("CEASA_MAX_LOTE", "500"))
 # SQL da previsão: copiado para a imagem a partir de sql/ (fonte da verdade no repositório)
 SQL_PREVISAO = Path(os.environ.get(
     "CEASA_SQL_PREVISAO",
-    Path(__file__).resolve().parent.parent / "sql" / "06_previsao_campeao_api.sql",
+    Path(__file__).resolve().parent.parent / "sql" / "06_previsoes_api.sql",
 ))

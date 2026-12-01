@@ -1,9 +1,12 @@
-"""Consultas ao BigQuery usadas pela aplicação.
+"""Dados usados pela aplicação: a previsão vem da API de inferência; o resto, do BigQuery.
 
 A aplicação só lê: tudo o que ela mostra foi gravado pelo pipeline (dataset mlops) ou vem das
-camadas silver/gold. Os resultados ficam em cache por 10 minutos.
+camadas silver/gold. A previsão de preço é pedida à api-inferencia (Cloud Run), que serve as
+previsões publicadas pelo MLOps; se a API não responder, o app lê a mesma view no BigQuery para
+não sair do ar. Os resultados ficam em cache por 10 minutos.
 """
 import json
+import logging
 import os
 from datetime import date
 
@@ -14,7 +17,14 @@ from google.cloud import bigquery
 import formato as f
 
 PROJETO = os.environ.get("PROJETO", "pdm-ceasa")
+URL_API = os.environ.get("API_INFERENCIA_URL", "https://api-inferencia-nyyrlqc3nq-uc.a.run.app")
+TIMEOUT_API_S = 60
+COLUNAS_PREVISAO = ["unique_id", "modelo", "ds", "horizonte", "yhat", "e_campeao", "ultima_semana", "gerado_em",
+                    "run_id"]
+log = logging.getLogger("app_precos")
 MLOPS = f"`{PROJETO}.mlops`"
+SILVER = f"`{PROJETO}.silver`"
+GOLD = f"`{PROJETO}.gold`"
 FUSO = "America/Sao_Paulo"
 
 _TIPOS = {str: "STRING", int: "INT64", float: "FLOAT64", date: "DATE"}
@@ -25,8 +35,8 @@ def _cliente() -> bigquery.Client:
     return bigquery.Client(project=PROJETO)
 
 
-@st.cache_data(ttl=600, show_spinner="Consultando o BigQuery…")
-def _consultar(sql: str, **params) -> pd.DataFrame:
+def _executar(sql: str, **params) -> pd.DataFrame:
+    """Roda a consulta no BigQuery (sem cache; quem chama decide o tempo de cache)."""
     job_cfg = bigquery.QueryJobConfig(
         query_parameters=[bigquery.ScalarQueryParameter(k, _TIPOS[type(v)], v) for k, v in params.items()]
     )
@@ -36,6 +46,17 @@ def _consultar(sql: str, **params) -> pd.DataFrame:
         if str(df[coluna].dtype) == "dbdate":
             df[coluna] = pd.to_datetime(df[coluna])
     return df
+
+
+@st.cache_data(ttl=600, show_spinner="Consultando o BigQuery…")
+def _consultar(sql: str, **params) -> pd.DataFrame:
+    return _executar(sql, **params)
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def _consultar_ao_vivo(sql: str, **params) -> pd.DataFrame:
+    """Cache de 5 s: a página de tempo real precisa ver o evento que acabou de chegar."""
+    return _executar(sql, **params)
 
 
 def ultima_execucao() -> pd.Series | None:
@@ -94,12 +115,47 @@ def producao_atual() -> str:
     return "naive" if df.empty else df.iloc[0]["versao_id"]
 
 
+@st.cache_data(ttl=600, show_spinner="Buscando as previsões na API…")
+def _previsoes_da_api() -> pd.DataFrame:
+    """GET /previsao?modelos=todos na api-inferencia, com token de identidade da conta do app.
+
+    A API é privada (IAM): no Cloud Run o token vem da conta app-precos; localmente, do ADC.
+    Falha levanta exceção (e não fica em cache); quem chama decide o plano B.
+    """
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+    import requests
+
+    token = google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), URL_API)
+    resposta = requests.get(f"{URL_API}/previsao", params={"modelos": "todos"},
+                            headers={"Authorization": f"Bearer {token}"}, timeout=TIMEOUT_API_S)
+    resposta.raise_for_status()
+    corpo = resposta.json()
+    df = pd.DataFrame(corpo["previsoes"])
+    df["gerado_em"] = pd.to_datetime(corpo["gerado_em"], utc=True)
+    df["run_id"] = corpo["run_id"]
+    df["ds"] = pd.to_datetime(df["ds"])
+    df["ultima_semana"] = pd.to_datetime(df["ultima_semana"])
+    return df[COLUNAS_PREVISAO]
+
+
 def previsoes_atuais() -> pd.DataFrame:
-    df = _consultar(f"""
-        SELECT unique_id, modelo, ds, horizonte, yhat, e_campeao, ultima_semana, gerado_em, run_id
-        FROM {MLOPS}.previsoes_atuais
-    """)
-    return f.com_partes(df)
+    """Previsões publicadas (campeão e modelos de comparação).
+
+    Vêm da API de inferência; se ela falhar, da view mlops.previsoes_atuais no BigQuery.
+    A origem fica em df.attrs["fonte"] para a página mostrar.
+    """
+    try:
+        df, fonte = _previsoes_da_api(), "api"
+    except Exception as erro:  # noqa: BLE001 - qualquer falha da API cai no BigQuery
+        log.warning("API de inferência indisponível (%r); lendo as previsões do BigQuery", erro)
+        df, fonte = _consultar(f"""
+            SELECT unique_id, modelo, ds, horizonte, yhat, e_campeao, ultima_semana, gerado_em, run_id
+            FROM {MLOPS}.previsoes_atuais
+        """), "bigquery"
+    df = f.com_partes(df)
+    df.attrs["fonte"] = fonte
+    return df
 
 
 def historico(unique_id: str, cfg: dict) -> pd.DataFrame:
@@ -226,3 +282,39 @@ def versoes() -> pd.DataFrame:
 
 def historico_producao() -> pd.DataFrame:
     return _consultar(f"SELECT em, versao_id, tipo, motivo FROM {MLOPS}.producao ORDER BY em DESC")
+
+
+# --- Tempo real: resultado do pipeline de streaming (Pub/Sub -> Dataflow -> API -> BigQuery) ---
+
+def eventos_recentes(minutos: int) -> pd.DataFrame:
+    """Eventos classificados nos últimos `minutos`, um por evento_id (o Pub/Sub pode repetir)."""
+    return _consultar_ao_vivo(f"""
+        SELECT evento_id, processado_em, publicado_em, ceasa, produto, preco_comum, preco_previsto,
+               desvio_pct, score, classe, anomalia_injetada, latencia_ms, latencia_api_ms, modelo
+        FROM {SILVER}.cotacoes_enriquecidas
+        WHERE processado_em > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @minutos MINUTE)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY evento_id ORDER BY processado_em) = 1
+        ORDER BY processado_em DESC
+        LIMIT 1000
+    """, minutos=minutos)
+
+
+def rejeitados_recentes(minutos: int) -> pd.DataFrame:
+    return _consultar_ao_vivo(f"""
+        SELECT etapa, motivo, COUNT(*) AS eventos
+        FROM {SILVER}.cotacoes_rejeitadas
+        WHERE recebido_em > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @minutos MINUTE)
+        GROUP BY etapa, motivo
+    """, minutos=minutos)
+
+
+def alertas_do_dia() -> pd.DataFrame:
+    """Séries com alerta hoje na gold (alertas_preco_diario), do maior score para o menor."""
+    return _consultar_ao_vivo(f"""
+        SELECT ceasa, produto, situacao, eventos, preco_medio, preco_previsto, desvio_medio_pct,
+               score_maximo, ultimo_evento_em
+        FROM {GOLD}.alertas_preco_diario
+        WHERE data = CURRENT_DATE('{FUSO}') AND situacao IN ('ALERTA_ALTA', 'ALERTA_BAIXA')
+        ORDER BY score_maximo DESC
+        LIMIT 30
+    """)

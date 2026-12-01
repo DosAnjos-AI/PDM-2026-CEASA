@@ -59,3 +59,33 @@ class Lote(BaseModel):
 
 class ResultadoLote(BaseModel):
     resultados: list[Resultado]
+
+
+class PontoPrevisao(BaseModel):
+    unique_id: str
+    ceasa: str
+    produto: str
+    modelo: str
+    e_campeao: bool
+    ds: date = Field(description="dia previsto")
+    horizonte: int | None = Field(description="dias à frente da última data com dado")
+    yhat: float = Field(description="preço previsto (R$/kg)")
+    ultima_semana: date | None = Field(description="última data com dado usada na previsão")
+
+
+class RespostaPrevisao(BaseModel):
+    series: int
+    linhas: int
+    run_id: str | None
+    versao_id: str | None
+    gerado_em: datetime | None
+    previsoes: list[PontoPrevisao]
+
+
+class Serie(BaseModel):
+    unique_id: str
+    ceasa: str
+    produto: str
+    modelo_campeao: str
+    ds_min: date
+    ds_max: date

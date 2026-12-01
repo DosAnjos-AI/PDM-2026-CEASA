@@ -11,7 +11,7 @@ COPY servicos/api_inferencia/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY servicos/api_inferencia/app ./app
-COPY sql/consultas/metricas/06_previsao_campeao_api.sql ./sql/06_previsao_campeao_api.sql
+COPY sql/consultas/metricas/06_previsoes_api.sql ./sql/06_previsoes_api.sql
 
 # Usuário sem privilégio
 RUN useradd --create-home --uid 1001 api

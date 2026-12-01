@@ -2,7 +2,7 @@
 
 Orquestrador do projeto CEASA: dispara os jobs batch e o gerador de eventos, e faz o health check dos serviços no Cloud Run.
 
-> ⚠️ **Status: código pronto, nada ativo.** Todas as DAGs nascem **pausadas**. A VM não foi criada. Os gatilhos do Cloud Scheduler continuam sendo os responsáveis pelos jobs até alguém decidir trocar.
+> ✅ **Status: ativo desde 2026-12-01.** O Airflow roda na VM `airflow-ceasa` e assumiu os 4 gatilhos do Cloud Scheduler, que estão **pausados, não apagados**. `gerador_eventos` segue pausada até o tópico do streaming existir. Para voltar ao Scheduler: `bash orquestracao/airflow/infra/alternar_scheduler.sh retomar` e pausar as DAGs.
 
 ## 📁 Estrutura
 

@@ -28,13 +28,15 @@ JOB_PRATA_OURO = "atualizar-prata-ouro-diario"
 JOB_TREINO = "treino-precos"
 JOBS_MONITORADOS = [JOB_COLETA, JOB_CLIMA, JOB_PRATA_OURO, "atualizar-prata-ouro-evento", JOB_TREINO]
 
-# Cloud Run Services checados por HTTP. A API de inferência entra quando existir:
-# basta definir CEASA_URL_API_INFERENCIA no .env.
+# Cloud Run Services checados por HTTP (a API de inferência é privada: vai com token)
 URL_APP_PRECOS = os.environ.get("CEASA_URL_APP_PRECOS", "https://app-precos-nyyrlqc3nq-uc.a.run.app")
 URL_API_INFERENCIA = os.environ.get("CEASA_URL_API_INFERENCIA", "")
 
-# Tópico que o pipeline de streaming (Dataflow) vai ler. Ainda não existe no GCP.
+# Streaming: tópico lido pelo Dataflow e nome do job (pipelines/streaming)
 TOPICO_EVENTOS = os.environ.get("CEASA_TOPICO_EVENTOS", "cotacoes-eventos")
+JOB_DATAFLOW = os.environ.get("CEASA_JOB_DATAFLOW", "cotacoes-streaming")
+SQL_AMOSTRA_EVENTOS = "consultas/silver/27_amostra_eventos_gerador.sql"
+TIMEOUT_HTTP_S = 30
 
 log = logging.getLogger("ceasa")
 
@@ -47,18 +49,100 @@ def ler_sql(caminho_relativo: str) -> str:
     return arquivo.read_text(encoding="utf-8")
 
 
-def consultar(caminho_relativo: str) -> list[dict]:
+def consultar(caminho_relativo: str, parametros: list | None = None, registrar: bool = True) -> list[dict]:
     """Roda um .sql do repositório no BigQuery e devolve as linhas do último comando.
 
     Usa o cliente do BigQuery direto (e não um operador) porque as consultas do projeto
     são scripts com DECLARE, e o resultado que interessa é o do SELECT final.
+    `parametros`: lista de bigquery.ScalarQueryParameter/ArrayQueryParameter (@nome no SQL).
     """
     from google.cloud import bigquery
 
     cliente = bigquery.Client(project=PROJETO)
-    linhas = [dict(linha) for linha in cliente.query(ler_sql(caminho_relativo)).result()]
-    log.info("%s devolveu %d linha(s): %s", caminho_relativo, len(linhas), linhas)
+    config = bigquery.QueryJobConfig(query_parameters=parametros or [])
+    linhas = [dict(linha) for linha in cliente.query(ler_sql(caminho_relativo), job_config=config).result()]
+    if registrar:
+        log.info("%s devolveu %d linha(s): %s", caminho_relativo, len(linhas), linhas)
     return linhas
+
+
+def token_de_identidade(audiencia: str) -> str:
+    """Token OIDC da conta do Airflow para chamar um Cloud Run privado (IAM)."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    return google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), audiencia)
+
+
+def checar_http(url_base: str, caminho: str, autenticado: bool = False) -> None:
+    """Falha se o serviço não responder 200. URL vazia = serviço ainda não implantado.
+
+    autenticado=True envia token de identidade (serviço com --no-allow-unauthenticated).
+    """
+    import requests
+    from airflow.exceptions import AirflowFailException, AirflowSkipException
+
+    if not url_base:
+        raise AirflowSkipException("URL não configurada: serviço ainda não implantado.")
+    url = url_base.rstrip("/") + caminho
+    cabecalhos = {"Authorization": f"Bearer {token_de_identidade(url_base)}"} if autenticado else {}
+    try:
+        resposta = requests.get(url, headers=cabecalhos, timeout=TIMEOUT_HTTP_S)
+    except requests.RequestException as erro:
+        raise AirflowFailException(f"{url} não respondeu: {erro}") from erro
+    if resposta.status_code != 200:
+        raise AirflowFailException(f"{url} respondeu HTTP {resposta.status_code}")
+    log.info("%s OK (%.2f s)", url, resposta.elapsed.total_seconds())
+
+
+def publicar_cotacoes(quantidade: int, fracao_anomalias: float, fator_anomalia: float) -> dict:
+    """Publica cotações reais recentes como eventos do dia no tópico do streaming.
+
+    Cada evento parte de uma cotação real da silver, com a data de HOJE (a previsão do
+    campeão só cobre de hoje em diante). Uma fração recebe preço distorcido (multiplicado
+    ou dividido por fator_anomalia) e leva anomalia_injetada=true, o gabarito para conferir
+    a classificação da API. Devolve os evento_id publicados para quem quiser rastrear.
+    """
+    import json
+    import random
+    import uuid
+    from datetime import datetime, timezone
+
+    from airflow.providers.google.cloud.hooks.pubsub import PubSubHook
+
+    agora = datetime.now(timezone.utc)
+    hoje = agora.astimezone(FUSO).date().isoformat()
+    amostra = consultar(SQL_AMOSTRA_EVENTOS, registrar=False)[:quantidade]
+    if not amostra:
+        raise ValueError("Amostra vazia: nenhuma cotação recente para publicar.")
+
+    mensagens, ids, anomalias = [], [], 0
+    for linha in amostra:
+        anomalia = random.random() < fracao_anomalias
+        multiplicador = (fator_anomalia if random.random() < 0.5 else 1 / fator_anomalia) if anomalia else 1.0
+        anomalias += anomalia
+        evento = {
+            "evento_id": str(uuid.uuid4()),
+            "gerado_em": agora.isoformat(),
+            "data": hoje,
+            "data_cotacao_origem": linha["data"].isoformat(),
+            "ceasa": linha["ceasa"],
+            "grupo": linha["grupo_canonico"],
+            "produto": linha["produto_canonico"],
+            "preco_minimo": round(float(linha["preco_minimo"]) * multiplicador, 3),
+            "preco_comum": round(float(linha["preco_comum"]) * multiplicador, 3),
+            "preco_maximo": round(float(linha["preco_maximo"]) * multiplicador, 3),
+            "anomalia_injetada": anomalia,
+        }
+        ids.append(evento["evento_id"])
+        mensagens.append({
+            "data": json.dumps(evento, ensure_ascii=False).encode("utf-8"),
+            "attributes": {"origem": "airflow-gerador", "ceasa": str(linha["ceasa"])},
+        })
+    PubSubHook().publish(project_id=PROJETO, topic=TOPICO_EVENTOS, messages=mensagens)
+    log.info("Publicados %d eventos em %s (%d com anomalia injetada)", len(mensagens), TOPICO_EVENTOS, anomalias)
+    return {"publicados": len(mensagens), "anomalias_injetadas": anomalias, "topico": TOPICO_EVENTOS,
+            "evento_ids": ids, "publicado_em": agora.isoformat()}
 
 
 def no_horario(dag_run, data_interval_end, **_) -> bool:

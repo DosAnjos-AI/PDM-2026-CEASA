@@ -11,7 +11,7 @@
 
 -- --- Variaveis ---
 DECLARE tamanho_amostra INT64 DEFAULT 200;  -- teto; a DAG usa as N primeiras (parametro quantidade)
-DECLARE janela_dias INT64 DEFAULT 30;
+DECLARE janela_dias INT64 DEFAULT 7;  -- preco recente: com 30 dias o preco ja mudou e gera falso alarme
 
 SELECT
     data,

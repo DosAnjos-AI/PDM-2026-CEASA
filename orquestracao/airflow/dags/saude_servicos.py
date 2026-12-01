@@ -10,16 +10,14 @@ Checagens:
   - a silver.ceasa_unificado está fresca (mesma consulta da DAG de ingestão);
   - treino e inferência de MLOps sem falha recente e dentro do prazo.
 """
-import requests
 from airflow import DAG
-from airflow.exceptions import AirflowFailException, AirflowSkipException
+from airflow.exceptions import AirflowFailException
 from airflow.operators.python import PythonOperator
 
 from comum import (JOBS_MONITORADOS, PADRAO_DAG, PROJETO, REGIAO, URL_API_INFERENCIA,
-                   URL_APP_PRECOS, consultar, log)
+                   URL_APP_PRECOS, checar_http, consultar, log)
 
 # --- Configuração ---
-TIMEOUT_HTTP_S = 30
 # Streamlit expõe este caminho de saúde; a API de inferência deve expor /health
 CAMINHO_SAUDE_APP = "/_stcore/health"
 CAMINHO_SAUDE_API = "/health"
@@ -28,32 +26,6 @@ SQL_EXECUCOES = "consultas/metricas/05_execucoes_mlops_check.sql"
 # Prazos máximos desde o último sucesso (folga para fim de semana e feriado)
 MAX_HORAS_SEM_INFERENCIA = 4 * 24
 MAX_HORAS_SEM_TREINO = 8 * 24
-
-
-def token_de_identidade(audiencia: str) -> str:
-    """Token OIDC da conta do Airflow para chamar um Cloud Run privado (IAM)."""
-    import google.auth.transport.requests
-    import google.oauth2.id_token
-
-    return google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), audiencia)
-
-
-def checar_http(url_base: str, caminho: str, autenticado: bool = False) -> None:
-    """Falha se o serviço não responder 200. URL vazia = serviço ainda não implantado.
-
-    autenticado=True envia token de identidade (serviço com --no-allow-unauthenticated).
-    """
-    if not url_base:
-        raise AirflowSkipException("URL não configurada: serviço ainda não implantado.")
-    url = url_base.rstrip("/") + caminho
-    cabecalhos = {"Authorization": f"Bearer {token_de_identidade(url_base)}"} if autenticado else {}
-    try:
-        resposta = requests.get(url, headers=cabecalhos, timeout=TIMEOUT_HTTP_S)
-    except requests.RequestException as erro:
-        raise AirflowFailException(f"{url} não respondeu: {erro}") from erro
-    if resposta.status_code != 200:
-        raise AirflowFailException(f"{url} respondeu HTTP {resposta.status_code}")
-    log.info("%s OK (%.2f s)", url, resposta.elapsed.total_seconds())
 
 
 def checar_jobs() -> dict:

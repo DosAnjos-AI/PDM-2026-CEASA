@@ -35,7 +35,7 @@ case "${1:-}" in
       --service_account_email "$CONTA" \
       --enable_streaming_engine \
       --machine_type e2-standard-2 --num_workers 1 --max_num_workers 1 \
-      --labels origem=pdm-ceasa,camada=streaming
+      --labels origem=pdm-ceasa --labels camada=streaming
     ;;
   parar)
     id="$(job_ativo)"

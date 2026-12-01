@@ -49,6 +49,8 @@ if ! gcloud storage buckets describe "$BUCKET" --project "$PROJETO" >/dev/null 2
   gcloud storage buckets update "$BUCKET" --lifecycle-file /tmp/ciclo_dataflow.json
   rm -f /tmp/ciclo_dataflow.json
 fi
+# Sem soft delete: arquivos temporarios do Dataflow nao precisam de lixeira (custo a toa)
+gcloud storage buckets update "$BUCKET" --clear-soft-delete >/dev/null
 echo "bucket ok: $BUCKET"
 
 # --- Tabelas (antes das permissoes por tabela) ---

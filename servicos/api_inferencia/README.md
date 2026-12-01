@@ -1,12 +1,15 @@
 # 🔮 API de inferência: classificação de preços CEASA
 
-Cloud Run **Service** (FastAPI) chamado pelo pipeline de streaming (Dataflow) a cada evento. A API compara o preço da cotação com a **previsão do modelo campeão** para a mesma série (CEASA + produto) e dia, e devolve **predição, score e classe**, que o Dataflow anexa ao evento.
+Cloud Run **Service** (FastAPI) com duas funções sobre as previsões publicadas pelo MLOps:
+
+1. **Classificar eventos.** Chamada pelo Dataflow, compara o preço da cotação com a **previsão do modelo campeão** para a mesma série (CEASA + produto) e dia e devolve **predição, score e classe**, que o Dataflow anexa ao evento.
+2. **Servir a previsão de preço.** Chamada pelo `app-precos`, devolve a previsão por série e período, do campeão e dos modelos de comparação.
 
 | | |
 |---|---|
 | URL | https://api-inferencia-nyyrlqc3nq-uc.a.run.app (privada, só com IAM) |
 | Conta de serviço | `api-inferencia`, só com leitura no BigQuery |
-| Fonte da previsão | `mlops.previsoes_atuais`, via [`sql/consultas/metricas/06_previsao_campeao_api.sql`](../../sql/consultas/metricas/06_previsao_campeao_api.sql) |
+| Fonte da previsão | `mlops.previsoes_atuais` (campeão e modelos de comparação), via [`sql/consultas/metricas/06_previsoes_api.sql`](../../sql/consultas/metricas/06_previsoes_api.sql) |
 
 ## 📡 Endpoints
 
@@ -15,6 +18,8 @@ Cloud Run **Service** (FastAPI) chamado pelo pipeline de streaming (Dataflow) a 
 | `GET` | `/health` | Estado do cache (linhas, séries, período da previsão). Responde 200 quando está pronto e 503 sem previsão carregada. |
 | `POST` | `/prever` | Classifica um evento. |
 | `POST` | `/prever/lote` | Classifica até 500 eventos numa chamada. **O Dataflow usa este, por eficiência.** |
+| `GET` | `/previsao` | Previsão de preço. Filtros: `ceasa` e `produto` (juntos), `inicio`, `fim` e `modelos=campeao\|todos`. Sem série, devolve todas. Série desconhecida recebe **404**. **O `app-precos` usa este.** |
+| `GET` | `/series` | Séries com previsão, com o modelo campeão e o período coberto. |
 | `GET` | `/docs` | Documentação interativa (OpenAPI). |
 
 ### Entrada (evento)
@@ -48,7 +53,8 @@ Campos extras são aceitos e ignorados, então o payload completo do gerador pod
 - **Consulta à previsão, não execução do modelo a cada evento.** O campeão (Chronos-2) precisa do histórico da série e de bastante memória. A previsão do dia já é gerada pelo job `treino-precos`, e a API só consulta, o que mantém a resposta em milissegundos.
 - **Cache em memória com TTL de 30 min.** São cerca de 1.700 linhas. Se o recarregamento falhar, a API mantém a última carga boa. Sem nenhuma carga, responde 503 e não inventa resposta.
 - **Endpoint em lote** para o Dataflow fazer uma chamada HTTP a cada várias mensagens.
-- **Serviço privado (IAM).** Só o Airflow (`airflow-orquestrador`) e o Dataflow têm `run.invoker`.
+- **Serviço privado (IAM).** Só o Airflow (`airflow-orquestrador`), o Dataflow (`dataflow-streaming`) e o app (`app-precos`) têm `run.invoker`.
+- **Uma fonte para a previsão.** O app consulta a API em vez de ler o BigQuery direto. Quem consome a previsão não precisa conhecer as tabelas do MLOps nem a regra do campeão.
 - **Latência medida** no cabeçalho `Server-Timing` de toda resposta.
 
 ## 📈 Desempenho medido (01/12/2026)
@@ -63,7 +69,7 @@ Campos extras são aceitos e ignorados, então o payload completo do gerador pod
 ## 🛠️ Desenvolvimento e deploy
 
 ```bash
-# testes (18), a partir desta pasta
+# testes (27), a partir desta pasta
 pip install -r requirements-dev.txt && pytest -q
 
 # deploy (idempotente), a partir da raiz do repositório
@@ -73,6 +79,7 @@ bash servicos/api_inferencia/deploy.sh
 URL=https://api-inferencia-nyyrlqc3nq-uc.a.run.app
 curl -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" \
   -X POST $URL/prever -d '{"evento_id":"t1","data":"2026-12-01","ceasa":"ES","produto":"cenoura","preco_comum":4.55}'
+curl -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/previsao?ceasa=ES&produto=cenoura"
 ```
 
 O build usa a raiz do repositório como contexto, para copiar o SQL de `sql/` para a imagem. O arquivo `.gcloudignore-build` limita o upload ao necessário.

@@ -19,8 +19,12 @@ CONTA="${NOME_CONTA}@${PROJETO}.iam.gserviceaccount.com"
 REPO_IMAGENS="ceasa"
 IMAGEM="${REGIAO}-docker.pkg.dev/${PROJETO}/${REPO_IMAGENS}/${SERVICO}:$(git rev-parse --short HEAD)"
 LIMIAR_PCT="${CEASA_LIMIAR_PCT:-15}"
-# Quem pode chamar a API: o Airflow (health check e testes). O Dataflow entra quando existir.
-CHAMADORES=("serviceAccount:airflow-orquestrador@${PROJETO}.iam.gserviceaccount.com")
+# Quem pode chamar a API: Airflow (health check), Dataflow (classificação) e app-precos (previsão)
+CHAMADORES=(
+  "serviceAccount:airflow-orquestrador@${PROJETO}.iam.gserviceaccount.com"
+  "serviceAccount:dataflow-streaming@${PROJETO}.iam.gserviceaccount.com"
+  "serviceAccount:app-precos@${PROJETO}.iam.gserviceaccount.com"
+)
 
 [[ -f servicos/api_inferencia/Dockerfile ]] || { echo "ERRO: rodar a partir da raiz do repositório." >&2; exit 1; }
 

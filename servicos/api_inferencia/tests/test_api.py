@@ -15,9 +15,14 @@ from app.previsoes import CachePrevisoes, Previsao
 
 DIA = date(2026, 12, 1)
 GERADO = datetime(2026, 11, 30, 17, 19, tzinfo=timezone.utc)
+DIA2 = date(2026, 12, 2)
+BASE = date(2026, 11, 30)
 PREVISOES = [
-    Previsao("GO__tomate", DIA, 10.0, "Chronos2", "v1", GERADO),
-    Previsao("ES__cenoura", DIA, 2.5, "Chronos2", "v1", GERADO),
+    Previsao("GO__tomate", DIA, 10.0, "Chronos2", "v1", GERADO, True, 1, BASE, "r1"),
+    Previsao("GO__tomate", DIA2, 10.5, "Chronos2", "v1", GERADO, True, 2, BASE, "r1"),
+    Previsao("ES__cenoura", DIA, 2.5, "Chronos2", "v1", GERADO, True, 1, BASE, "r1"),
+    # modelo de comparação: aparece em /previsao?modelos=todos, nunca na classificação
+    Previsao("GO__tomate", DIA, 99.0, "Naive", "v1", GERADO, False, 1, BASE, "r1"),
 ]
 
 
@@ -133,3 +138,49 @@ def test_falha_no_recarregamento_mantem_cache_antigo():
         r = c.post("/prever", json=evento())
         assert r.status_code == 200 and r.json()["classe"] == "NORMAL"
         assert cache.ultimo_erro is not None
+
+
+# --- previsão de preço (GET /previsao, GET /series) ---
+
+def test_classificacao_usa_so_o_campeao(cliente):
+    r = cliente.post("/prever", json=evento(preco_comum=10.0))
+    assert r.json()["preco_previsto"] == 10.0 and r.json()["modelo"] == "Chronos2"
+
+
+def test_previsao_de_uma_serie(cliente):
+    r = cliente.get("/previsao", params={"ceasa": "go", "produto": "Tomate"})
+    assert r.status_code == 200
+    corpo = r.json()
+    assert corpo["series"] == 1 and corpo["linhas"] == 2 and corpo["run_id"] == "r1"
+    assert [p["ds"] for p in corpo["previsoes"]] == ["2026-12-01", "2026-12-02"]
+    assert {p["modelo"] for p in corpo["previsoes"]} == {"Chronos2"}
+    assert corpo["previsoes"][0]["horizonte"] == 1 and corpo["previsoes"][0]["ultima_semana"] == "2026-11-30"
+
+
+def test_previsao_filtra_periodo_e_inclui_modelos_de_comparacao(cliente):
+    r = cliente.get("/previsao", params={"ceasa": "GO", "produto": "tomate", "fim": "2026-12-01", "modelos": "todos"})
+    modelos = {(p["modelo"], p["e_campeao"]) for p in r.json()["previsoes"]}
+    assert modelos == {("Chronos2", True), ("Naive", False)}
+
+
+def test_previsao_de_todas_as_series(cliente):
+    corpo = cliente.get("/previsao", params={"modelos": "todos"}).json()
+    assert corpo["series"] == 2 and corpo["linhas"] == 4
+
+
+@pytest.mark.parametrize("params, codigo", [
+    ({"ceasa": "GO", "produto": "jabuticaba"}, 404),
+    ({"ceasa": "GO"}, 422),                                  # ceasa sem produto
+    ({"inicio": "2026-12-05", "fim": "2026-12-01"}, 422),    # período invertido
+    ({"modelos": "alguns"}, 422),
+])
+def test_previsao_erros(cliente, params, codigo):
+    assert cliente.get("/previsao", params=params).status_code == codigo
+
+
+def test_series(cliente):
+    r = cliente.get("/series")
+    assert r.status_code == 200
+    series = {s["unique_id"]: s for s in r.json()}
+    assert set(series) == {"ES__cenoura", "GO__tomate"}
+    assert series["GO__tomate"]["ds_max"] == "2026-12-02" and series["GO__tomate"]["modelo_campeao"] == "Chronos2"

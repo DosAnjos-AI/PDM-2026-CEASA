@@ -1,8 +1,8 @@
-"""Cache em memória da previsão do campeão, recarregado do BigQuery por TTL.
+"""Cache em memória das previsões publicadas, recarregado do BigQuery por TTL.
 
 A previsão muda uma vez por dia (job treino-precos), então consultar o BigQuery a cada
-evento seria lento e caro. A API carrega tudo (cerca de 1.700 linhas) e responde da
-memória em microssegundos.
+pedido seria lento e caro. A API carrega tudo (cerca de 5.000 linhas: campeão e modelos de
+comparação) e responde da memória em microssegundos. A classificação usa só o campeão.
 
 Falha ao recarregar não derruba a API: mantém a última carga boa e registra o erro. Sem
 nenhuma carga boa, a API se declara indisponível (/health 503).
@@ -26,6 +26,10 @@ class Previsao:
     modelo: str
     versao_id: str
     gerado_em: datetime
+    e_campeao: bool = True
+    horizonte: int | None = None
+    ultima_semana: date | None = None
+    run_id: str | None = None
 
 
 def carregar_do_bigquery(projeto: str, sql: Path) -> list[Previsao]:
@@ -34,7 +38,8 @@ def carregar_do_bigquery(projeto: str, sql: Path) -> list[Previsao]:
 
     cliente = bigquery.Client(project=projeto)
     linhas = cliente.query(sql.read_text(encoding="utf-8")).result()
-    return [Previsao(l["unique_id"], l["ds"], float(l["yhat"]), l["modelo"], l["versao_id"], l["gerado_em"])
+    return [Previsao(l["unique_id"], l["ds"], float(l["yhat"]), l["modelo"], l["versao_id"], l["gerado_em"],
+                     bool(l["e_campeao"]), l["horizonte"], l["ultima_semana"], l["run_id"])
             for l in linhas]
 
 
@@ -43,7 +48,8 @@ class CachePrevisoes:
         self._carregador = carregador
         self._ttl_s = ttl_s
         self._trava = threading.Lock()
-        self._dados: dict[tuple[str, date], Previsao] = {}
+        self._dados: dict[tuple[str, date], Previsao] = {}   # campeão por (série, dia): classificação
+        self._todas: list[Previsao] = []                       # todos os modelos: GET /previsao
         self._carregado_em: float | None = None
         self.ultimo_erro: str | None = None
 
@@ -51,7 +57,8 @@ class CachePrevisoes:
         """Substitui o cache inteiro de uma vez; em erro, mantém o anterior."""
         inicio = time.monotonic()
         try:
-            novos = {(p.unique_id, p.ds): p for p in self._carregador()}
+            todas = list(self._carregador())
+            novos = {(p.unique_id, p.ds): p for p in todas if p.e_campeao}
         except Exception as erro:  # noqa: BLE001 - qualquer falha do BigQuery mantém o cache antigo
             self.ultimo_erro = repr(erro)[:500]
             log.exception("Falha ao recarregar previsões; mantendo %d linhas em cache", len(self._dados))
@@ -60,11 +67,11 @@ class CachePrevisoes:
             self.ultimo_erro = "consulta de previsão voltou vazia"
             log.error("Consulta de previsão voltou vazia; mantendo %d linhas em cache", len(self._dados))
             return
-        self._dados = novos
+        self._dados, self._todas = novos, todas
         self._carregado_em = time.time()
         self.ultimo_erro = None
-        log.info("Previsões carregadas: %d linhas, %d séries em %.2f s",
-                 len(novos), len({k[0] for k in novos}), time.monotonic() - inicio)
+        log.info("Previsões carregadas: %d linhas (%d do campeão), %d séries em %.2f s",
+                 len(todas), len(novos), len({k[0] for k in novos}), time.monotonic() - inicio)
 
     def _vencido(self) -> bool:
         return self._carregado_em is None or time.time() - self._carregado_em > self._ttl_s
@@ -79,7 +86,27 @@ class CachePrevisoes:
                 self._trava.release()
 
     def buscar(self, unique_id: str, ds: date) -> Previsao | None:
+        """Previsão do campeão para a série no dia (usada na classificação)."""
         return self._dados.get((unique_id, ds))
+
+    def filtrar(self, unique_id: str | None = None, inicio: date | None = None, fim: date | None = None,
+                so_campeao: bool = True) -> list[Previsao]:
+        """Previsões publicadas, com filtros opcionais; ordenadas por série, modelo e dia."""
+        return sorted(
+            (p for p in self._todas
+             if (unique_id is None or p.unique_id == unique_id)
+             and (inicio is None or p.ds >= inicio)
+             and (fim is None or p.ds <= fim)
+             and (p.e_campeao or not so_campeao)),
+            key=lambda p: (p.unique_id, p.modelo, p.ds),
+        )
+
+    def series(self) -> dict[str, list[Previsao]]:
+        """Previsões do campeão agrupadas por série."""
+        grupos: dict[str, list[Previsao]] = {}
+        for (uid, _), p in self._dados.items():
+            grupos.setdefault(uid, []).append(p)
+        return grupos
 
     @property
     def pronto(self) -> bool:

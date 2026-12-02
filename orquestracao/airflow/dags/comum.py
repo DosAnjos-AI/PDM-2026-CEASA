@@ -96,10 +96,12 @@ def checar_http(url_base: str, caminho: str, autenticado: bool = False) -> None:
 
 
 def publicar_cotacoes(quantidade: int, fracao_anomalias: float, fator_anomalia: float) -> dict:
-    """Publica cotações reais recentes como eventos do dia no tópico do streaming.
+    """Publica cotações reais recentes como eventos no tópico do streaming.
 
-    Cada evento parte de uma cotação real da silver, com a data de HOJE (a previsão do
-    campeão só cobre de hoje em diante). Uma fração recebe preço distorcido (multiplicado
+    Cada evento parte de uma cotação real da silver, com a data do primeiro dia, a partir
+    de hoje, em que o campeão tem previsão para a série (data_evento, calculada no SQL da
+    amostra): hoje, ou amanhã para a CEASA cujo boletim de hoje já entrou na silver. Com a
+    data de hoje fixa, esses eventos saíam SEM_PREVISAO. Uma fração recebe preço distorcido (multiplicado
     ou dividido por fator_anomalia) e leva anomalia_injetada=true, o gabarito para conferir
     a classificação da API. Devolve os evento_id publicados para quem quiser rastrear.
     """
@@ -111,10 +113,9 @@ def publicar_cotacoes(quantidade: int, fracao_anomalias: float, fator_anomalia: 
     from airflow.providers.google.cloud.hooks.pubsub import PubSubHook
 
     agora = datetime.now(timezone.utc)
-    hoje = agora.astimezone(FUSO).date().isoformat()
     amostra = consultar(SQL_AMOSTRA_EVENTOS, registrar=False)[:quantidade]
     if not amostra:
-        raise ValueError("Amostra vazia: nenhuma cotação recente para publicar.")
+        raise ValueError("Amostra vazia: nenhuma cotação recente com previsão do campeão para publicar.")
 
     mensagens, ids, anomalias = [], [], 0
     for linha in amostra:
@@ -124,7 +125,7 @@ def publicar_cotacoes(quantidade: int, fracao_anomalias: float, fator_anomalia: 
         evento = {
             "evento_id": str(uuid.uuid4()),
             "gerado_em": agora.isoformat(),
-            "data": hoje,
+            "data": linha["data_evento"].isoformat(),
             "data_cotacao_origem": linha["data"].isoformat(),
             "ceasa": linha["ceasa"],
             "grupo": linha["grupo_canonico"],

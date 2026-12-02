@@ -40,9 +40,11 @@
 # LOAD DATA OVERWRITE, CREATE OR REPLACE ou MERGE que nao muda nada quando o
 # CSV e o mesmo.
 #
-# Falha ruidosa: set -e aborta no primeiro erro da CEASA-GO ou do BigQuery.
-# Uma outra sede que falha nao e enviada (o objeto anterior dela fica no
-# bucket), as demais seguem, e o script termina com codigo 1 nomeando-a.
+# Falha ruidosa: set -e aborta no primeiro erro do BigQuery ou do manifesto.
+# Uma sede que falha, a CEASA-GO inclusive, nao e enviada (o objeto anterior
+# dela fica no bucket e a Bronze dela nao e tocada), as demais seguem, e o
+# script termina com codigo 1 nomeando-a. Antes a GO abortava tudo: em
+# 01/12/2026 a mudanca do site dela deixou as cinco sedes sem atualizar.
 set -euo pipefail
 
 # --- Configuracao (unica fonte dos valores usados abaixo) ---
@@ -101,36 +103,51 @@ for uf in go "${SEDES[@]}"; do
     [[ -n "${EXTENSOES_BRUTO[${uf}]:-}" ]] || { echo "ERRO: sem extensao de bruto para ${uf} em EXTENSOES_BRUTO" >&2; exit 1; }
 done
 
-echo "== 1/5 CEASA-GO: coleta (a partir de ${ANO_INICIAL_GO}), extracao e upload"
-python3 ingestao/ceasa_scraper.py --start-year "${ANO_INICIAL_GO}" --out "${DIR_BRUTO}/go"
-assinatura_go="$( {
-    find -H "${DIR_BRUTO}/go" -type f -iname '*.pdf' -printf '%P %s\n' | LC_ALL=C sort
-    sha256sum ingestao/ceasa_extrair.py | cut -d' ' -f1
-    echo "falhas_esperadas=${FALHAS_ESPERADAS_GO}"
-} | sha256sum | cut -d' ' -f1 )"
-# Falha ao ler a assinatura anterior (objeto ausente, rede) so leva a extrair.
-assinatura_anterior="$(gcloud storage cat "${BUCKET}/${OBJETO_ASSINATURA_GO}" --project="${PROJETO}" 2>/dev/null || true)"
-if [[ "${EXTRAIR_TUDO}" != 1 && "${assinatura_go}" == "${assinatura_anterior}" ]] \
-   && gcloud storage ls "${BUCKET}/${OBJETO_CSV_GO}" --project="${PROJETO}" >/dev/null 2>&1; then
-    echo "-- PDFs da GO iguais aos do CSV no bucket (assinatura ${assinatura_go:0:12}): extracao pulada"
-else
+# Sedes que falharam nesta execucao, reportadas no resumo (codigo de saida 1).
+sedes_com_falha=()
+# Sedes cujo CSV foi enviado nesta execucao; so elas tem a Bronze atualizada.
+# A GO entra sempre que a etapa 1 termina bem: mesmo com a extracao pulada, o
+# 02_ceasa_go.sql roda (e um MERGE sem efeito se nada mudou), o que cobre uma
+# execucao anterior que enviou o CSV e falhou antes de chegar ao BigQuery.
+sedes_enviadas=()
+
+# Coleta, extracao e upload da CEASA-GO. Roda dentro de um if, onde o set -e
+# fica desligado; por isso cada passo termina em "|| return 1" explicito.
+coletar_go() {
+    local assinatura_go assinatura_anterior
+    python3 ingestao/ceasa_scraper.py --start-year "${ANO_INICIAL_GO}" --out "${DIR_BRUTO}/go" || return 1
+    assinatura_go="$( {
+        find -H "${DIR_BRUTO}/go" -type f -iname '*.pdf' -printf '%P %s\n' | LC_ALL=C sort
+        sha256sum ingestao/ceasa_extrair.py | cut -d' ' -f1
+        echo "falhas_esperadas=${FALHAS_ESPERADAS_GO}"
+    } | sha256sum | cut -d' ' -f1 )" || return 1
+    # Falha ao ler a assinatura anterior (objeto ausente, rede) so leva a extrair.
+    assinatura_anterior="$(gcloud storage cat "${BUCKET}/${OBJETO_ASSINATURA_GO}" --project="${PROJETO}" 2>/dev/null || true)"
+    if [[ "${EXTRAIR_TUDO}" != 1 && "${assinatura_go}" == "${assinatura_anterior}" ]] \
+       && gcloud storage ls "${BUCKET}/${OBJETO_CSV_GO}" --project="${PROJETO}" >/dev/null 2>&1; then
+        echo "-- PDFs da GO iguais aos do CSV no bucket (assinatura ${assinatura_go:0:12}): extracao pulada"
+        return 0
+    fi
     python3 ingestao/ceasa_extrair.py --ocr \
             --entrada "${DIR_BRUTO}/go" \
             --saida "${DIR_CSV}/cotacoes_site.csv" \
-            --falhas-esperadas "${FALHAS_ESPERADAS_GO}"
-    gcloud storage cp "${DIR_CSV}/cotacoes_site.csv" "${BUCKET}/${OBJETO_CSV_GO}" --project="${PROJETO}"
+            --falhas-esperadas "${FALHAS_ESPERADAS_GO}" || return 1
+    gcloud storage cp "${DIR_CSV}/cotacoes_site.csv" "${BUCKET}/${OBJETO_CSV_GO}" --project="${PROJETO}" || return 1
     # So depois do CSV: assinatura no bucket sempre descreve o CSV que la esta.
-    echo "${assinatura_go}" > "${DIR_CSV}/assinatura_go.txt"
-    gcloud storage cp "${DIR_CSV}/assinatura_go.txt" "${BUCKET}/${OBJETO_ASSINATURA_GO}" --project="${PROJETO}"
+    echo "${assinatura_go}" > "${DIR_CSV}/assinatura_go.txt" || return 1
+    gcloud storage cp "${DIR_CSV}/assinatura_go.txt" "${BUCKET}/${OBJETO_ASSINATURA_GO}" --project="${PROJETO}" || return 1
+}
+
+echo "== 1/5 CEASA-GO: coleta (a partir de ${ANO_INICIAL_GO}), extracao e upload"
+# Mesma regra das demais sedes: a falha da GO e registrada e o ciclo segue.
+if coletar_go; then
+    sedes_enviadas+=(go)
+else
+    echo "ERRO: CEASA-GO falhou; o CSV anterior dela continua no bucket" >&2
+    sedes_com_falha+=(go)
 fi
 
 echo "== 2/5 demais sedes: ${SEDES[*]}"
-sedes_com_falha=()
-# Sedes cujo CSV foi enviado nesta execucao; so elas tem a Bronze atualizada.
-# A GO entra sempre: mesmo com a extracao pulada, o 02_ceasa_go.sql roda (e um
-# MERGE sem efeito se nada mudou), o que cobre uma execucao anterior que enviou
-# o CSV e falhou antes de chegar ao BigQuery.
-sedes_enviadas=(go)
 # O que ja esta na Bronze de cada sede. Falha na consulta (projeto novo, sem
 # as tabelas ainda) nao e erro: so leva a extracao completa, que e o caminho
 # seguro.

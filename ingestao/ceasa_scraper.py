@@ -2,8 +2,24 @@
 """
 Scraper das cotacoes diarias da CEASA-GO.
 
-Percorre a hierarquia do site:
-    cotacoes-diarias/  ->  paginas por ano  ->  paginas por mes  ->  PDFs diarios
+Duas fontes, os PDFs de ambas no mesmo layout e no mesmo destino
+(<ano>/<mes>/<AAAA-MM-DD>.pdf):
+
+1. Portal novo (allwork.ceasa.go.gov.br), fonte dos boletins desde
+   2026-08-07. A API publica lista as datas publicadas e serve o PDF de cada
+   uma:
+       /api/public/cotacoes/datas                -> {"dates": ["AAAA-MM-DD", ...]}
+       /api/public/cotacoes/<AAAA-MM-DD>/boletim.pdf
+
+2. Site antigo (goias.gov.br/ceasa), historico ate 2025. Percorre:
+    cotacoes-diarias-<ano>/  ->  paginas por mes  ->  PDFs diarios
+   Desde dez/2026 a raiz cotacoes-diarias/ redireciona para a pagina de 2022 e
+   nao lista mais os anos; por isso a pagina de cada ano e aberta pelo
+   endereco direto, alem dos links que a raiz ainda trouxer.
+
+Uma fonte fora do ar nao derruba a outra: o scraper so falha se nenhuma das
+duas devolver PDF. Quando a mesma data aparece nas duas, vale a do site
+antigo, que e a que ja esta no bucket.
 
 Os slugs das paginas de mes nao seguem um padrao unico
 (ex.: "cotacao-diaria-junho", "cotacoes-diarias-marco-de-2024",
@@ -40,7 +56,13 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 RAIZ = "https://goias.gov.br/ceasa/cotacoes-diarias/"
-UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+# Pagina de cada ano no site antigo, aberta direto (a raiz nao lista mais os anos)
+MODELO_URL_ANO = "https://goias.gov.br/ceasa/cotacoes-diarias-{ano}/"
+# API publica do portal novo da CEASA-GO
+API_PORTAL = "https://allwork.ceasa.go.gov.br/api/public/cotacoes"
+URL_DATAS_PORTAL = f"{API_PORTAL}/datas"
+MODELO_PDF_PORTAL = API_PORTAL + "/{data}/boletim.pdf"
+UA ="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 MESES = {
     "janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6,
@@ -51,6 +73,7 @@ RE_ANO_URL = re.compile(r"cotacoes?-diarias?-(\d{4})/?$")
 RE_DATA_ARQ = re.compile(r"(\d{2})[-_.](\d{2})[-_.](\d{4})")
 RE_DATA_TXT = re.compile(r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{2,4})")
 RE_CAMINHO_UPLOAD = re.compile(r"/uploads/sites/\d+/(\d{4})/(\d{2})/")
+RE_DATA_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
 def sem_acento(texto: str) -> str:
@@ -125,19 +148,43 @@ class Scraper:
     # --------------------------------------------------------------- crawling
 
     def anos(self, inicio: int, fim: int) -> list[tuple[int, str]]:
-        sopa = self.sopa(RAIZ)
-        if sopa is None:
-            return []
         achados: dict[int, str] = {}
-        for a in self.conteudo(sopa).select("a[href]"):
-            url = urljoin(RAIZ, a["href"].replace("/ceasa//", "/ceasa/"))
-            m = RE_ANO_URL.search(urlparse(url).path)
-            if m:
-                ano = int(m.group(1))
-                if inicio <= ano <= fim:
-                    achados.setdefault(ano, url)
-        # a propria pagina do ano corrente costuma ficar so no menu lateral
+        sopa = self.sopa(RAIZ)
+        if sopa is not None:
+            for a in self.conteudo(sopa).select("a[href]"):
+                url = urljoin(RAIZ, a["href"].replace("/ceasa//", "/ceasa/"))
+                m = RE_ANO_URL.search(urlparse(url).path)
+                if m:
+                    ano = int(m.group(1))
+                    if inicio <= ano <= fim:
+                        achados.setdefault(ano, url)
+        # A raiz deixou de listar os anos (redireciona para a pagina de 2022), e
+        # a do ano corrente sempre ficou so no menu lateral: os anos que faltam
+        # entram pelo endereco direto. Ano sem pagina (404) so nao traz mes.
+        for ano in range(inicio, min(fim, time.localtime().tm_year) + 1):
+            achados.setdefault(ano, MODELO_URL_ANO.format(ano=ano))
         return sorted(achados.items())
+
+    def portal(self, inicio: int, fim: int) -> list[Doc] | None:
+        """Boletins do portal novo no intervalo de anos; None se a API falhar."""
+        self._aguarda()
+        try:
+            r = self.sessao.get(URL_DATAS_PORTAL, timeout=self.timeout)
+            r.raise_for_status()
+            datas = r.json()["dates"]
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            print(f"  ! falha ao listar as datas do portal {URL_DATAS_PORTAL}: {e}", file=sys.stderr)
+            return None
+        docs: list[Doc] = []
+        for data in datas:
+            m = RE_DATA_ISO.match(str(data))
+            if not m:
+                print(f"  ! data fora do formato AAAA-MM-DD no portal: {data!r}", file=sys.stderr)
+                continue
+            ano, mes, dia = (int(x) for x in m.groups())
+            if inicio <= ano <= fim:
+                docs.append(Doc(MODELO_PDF_PORTAL.format(data=data), ano, mes, dia))
+        return docs
 
     def meses(self, ano: int, url_ano: str) -> list[tuple[int, str]]:
         sopa = self.sopa(url_ano)
@@ -200,12 +247,8 @@ class Scraper:
     def coletar(self, inicio: int, fim: int) -> list[Doc]:
         vistos: set[str] = set()
         docs: list[Doc] = []
-        anos = self.anos(inicio, fim)
-        if not anos:
-            print("Nenhuma pagina de ano encontrada (site fora do ar ou layout mudou?).", file=sys.stderr)
-            return []
-        print(f"Anos encontrados: {', '.join(str(a) for a, _ in anos)}")
-        for ano, url_ano in anos:
+        print("Site antigo (goias.gov.br/ceasa):")
+        for ano, url_ano in self.anos(inicio, fim):
             meses = self.meses(ano, url_ano)
             print(f"\n{ano}: {len(meses)} mes(es)")
             for mes, url_mes in meses:
@@ -213,6 +256,24 @@ class Scraper:
                 vistos.update(d.url for d in achados)
                 docs.extend(achados)
                 print(f"  {ano}-{mes:02d}: {len(achados):3d} PDF(s)  <- {url_mes}")
+        if not docs:
+            print("AVISO: site antigo sem PDF no intervalo (fora do ar ou layout mudou?).", file=sys.stderr)
+
+        print("\nPortal novo (allwork.ceasa.go.gov.br):")
+        do_portal = self.portal(inicio, fim)
+        if do_portal is None:
+            print("AVISO: portal novo indisponivel; seguem so os PDFs do site antigo.", file=sys.stderr)
+        else:
+            # Mesmo destino nas duas fontes: dois downloads para o mesmo arquivo
+            # disputariam o .part. Vale o primeiro, do site antigo.
+            destinos = {d.destino_rel for d in docs}
+            novos = [d for d in do_portal if d.destino_rel not in destinos]
+            print(f"  {len(do_portal)} boletim(ns) no intervalo, {len(novos)} fora do site antigo")
+            docs.extend(novos)
+
+        if not docs:
+            print("Nenhum PDF encontrado em nenhuma das fontes (site e portal fora do ar ou layout mudou?).",
+                  file=sys.stderr)
         return docs
 
     # ------------------------------------------------------------- download

@@ -4,9 +4,11 @@
 chama a API de inferência no Cloud Run e grava o evento enriquecido. Sem agendamento:
 roda só quando disparada à mão (demonstração ou carga de teste), com parâmetros.
 
-Cada evento parte de uma cotação real recente da silver, mas com a data de HOJE: a API
-compara o preço com a previsão do campeão para o dia, e a previsão só cobre de hoje em
-diante. Uma fração dos eventos recebe preço distorcido (anomalia injetada) para a
+Cada evento parte de uma cotação real recente da silver, mas com a data do primeiro dia,
+a partir de hoje, em que o campeão tem previsão para a série: a API compara o preço com a
+previsão do campeão para aquele dia, e a previsão começa no dia seguinte ao último dado da
+série (hoje, ou amanhã para a CEASA que já tem o boletim de hoje). Uma fração dos eventos
+recebe preço distorcido (anomalia injetada) para a
 classificação ACIMA/ABAIXO_DO_ESPERADO aparecer na demonstração; o campo
 `anomalia_injetada` permite conferir depois se a API acertou.
 

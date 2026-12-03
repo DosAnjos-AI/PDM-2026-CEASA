@@ -15,6 +15,7 @@ import pandas as pd
 import yaml
 from google.cloud import bigquery
 
+from pipeline import vertex
 from pipeline.campeao import VERSAO_NAIVE
 from pipeline.registro import Registro
 
@@ -54,6 +55,8 @@ def main() -> None:
         "motivo": f"{args.motivo} (antes: {anterior})", "run_id": None,
     }]))
     log.info("Produção: %s -> %s", anterior, args.versao)
+    # O apelido "producao" no Vertex AI acompanha o rollback (falha só gera ALERTA_VERTEX no log)
+    vertex.espelhar(cliente, cfg)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import pandas as pd
 import yaml
 from google.cloud import bigquery
 
-from pipeline import avaliacao, campeao, dados, modelos, previsao
+from pipeline import avaliacao, campeao, dados, modelos, previsao, vertex
 from pipeline.registro import Registro
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -158,6 +158,8 @@ def main() -> None:
                     }]))
                 registro.gravar("previsoes", futuras.assign(
                     run_id=run_id, versao_id=versao_prod, gerado_em=datetime.now(timezone.utc)))
+                # 4. Espelho no Vertex AI (Model Registry e Experiments); falha não desfaz o que foi gravado
+                execucao["erro"] = vertex.espelhar(cliente, cfg, execucao)
     except Exception as erro:
         execucao.update(status="falhou", erro=repr(erro)[:2000])
         log.exception("Execução %s falhou", run_id)

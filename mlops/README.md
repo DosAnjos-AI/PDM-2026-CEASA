@@ -16,6 +16,7 @@ Cloud Scheduler (toda terça 17:00, America/Sao_Paulo, depois da atualização d
         6. Compara candidata x campeão atual nos cortes de holdout -> promove ou rejeita
         7. Prevê os próximos 14 dias com o Naive e os dois Chronos e marca o campeão em produção
         8. Grava execução, métricas, versão, decisão e previsões no BigQuery
+        9. Espelha a versão no Vertex AI Model Registry e o treino no Vertex Experiments
 ```
 
 ## Dados
@@ -205,6 +206,50 @@ Para disparar na mão (mesmo efeito do aviso da ingestão):
 gcloud pubsub topics publish ceasa-dados-atualizados --project pdm-ceasa --message '{\"origem\":\"manual\"}'
 ```
 
+## Vertex AI (Model Registry e Experiments)
+
+Cada versão do campeão fica registrada no **Vertex AI Model Registry**, e cada treino no
+**Vertex Experiments**. O BigQuery continua sendo a fonte da verdade: o Vertex é um espelho do que
+o pipeline já decidiu, feito por [pipeline/vertex.py](pipeline/vertex.py) (configuração em
+`vertex:` no [config/treino.yaml](config/treino.yaml)).
+
+| No pipeline | No Vertex AI |
+|---|---|
+| Linha de `mlops.versoes` (versão candidata de cada treino) | Versão do modelo `previsao-precos-ceasa`, com o apelido `v-<versao_id>` |
+| `mlops.producao_atual` (versão em produção) | Apelido `producao` e versão padrão do modelo; acompanha promoções e rollbacks |
+| `mlops.execucoes` e `mlops.metricas` (treino e erro de cada modelo) | Execução `run-<run_id>` no experimento `treino-precos-ceasa`, com os parâmetros e o MAE e o ganho sobre o Naive de cada modelo (todos os cortes e holdout) |
+
+Cada versão aponta para um pacote em `gs://pdm-ceasa-dados/mlops/vertex/v-<versao_id>/`
+(`modelo_por_serie.json`, `config.json`, `hiperparametros.json` e `versao.json`, com as métricas do
+holdout e a decisão) e para a imagem do job `treino-precos`, que traz o código de previsão e os
+pesos do Chronos. Os rótulos da versão têm `versao_id`, `decisao`, `modelo_principal` e `versao_codigo`.
+
+- **Sem endpoint:** nada fica ligado no Vertex. As previsões continuam saindo do job e da API de
+  inferência. A imagem registrada é um job em lote, sem servidor HTTP, então a versão não é feita
+  para ser implantada num endpoint do Vertex.
+- **Chronos zero-shot:** os pesos do Chronos-2 são os mesmos em todas as versões (vêm da imagem). O
+  que muda de uma versão para outra é o modelo escolhido para cada série, a configuração e as métricas.
+- **Quando roda:** no fim de cada treino de produção e de cada rollback. É idempotente: registra só
+  o que falta e acerta o apelido. Se o Vertex falhar, o treino não falha (o que importa já está no
+  BigQuery): o log mostra `ALERTA_VERTEX`, a coluna `erro` de `mlops.execucoes` guarda a mensagem e
+  a próxima sincronização completa o que faltou.
+- **Lento:** o Vertex leva de 3 a 10 minutos para registrar cada versão, tempo que se soma ao treino.
+
+Sincronizar ou conferir na mão:
+
+```powershell
+python -m pipeline.vertex --sincronizar
+python -m pipeline.vertex --listar
+gcloud ai models list --region us-central1 --project pdm-ceasa
+```
+
+A conta `airflow-mlops` precisa de `roles/aiplatform.user` no projeto e de gravação no bucket:
+
+```powershell
+gcloud storage buckets add-iam-policy-binding gs://pdm-ceasa-dados `
+  --member serviceAccount:airflow-mlops@pdm-ceasa.iam.gserviceaccount.com --role roles/storage.objectUser
+```
+
 ## Alertas e orçamento
 
 | Alerta | Quando dispara | Como foi criado |
@@ -271,5 +316,6 @@ gcloud run jobs deploy treino-precos --source . --region us-central1 --project p
 | Cloud Monitoring | alertas "job treino-precos falhou" e "CEASA sem dados novos"; orçamento de US$ 5/mês na conta de faturamento |
 | Cloud Run Service | `app-precos` (aplicação Streamlit, ver [../app](../app)) |
 | Contas de serviço | `airflow-mlops` (pipeline: BigQuery + `run.invoker` no job) e `app-precos` (aplicação: só leitura) |
+| Vertex AI | Modelo `previsao-precos-ceasa` (Model Registry, apelido `producao`) e experimento `treino-precos-ceasa`; pacotes em `gs://pdm-ceasa-dados/mlops/vertex/` |
 | Imagens | Artifact Registry `cloud-run-source-deploy` |
 | Dados | Dataset BigQuery `mlops` (US) |

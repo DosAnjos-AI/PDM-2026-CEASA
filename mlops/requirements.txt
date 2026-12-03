@@ -12,6 +12,8 @@ db-dtypes==1.8.0
 PyYAML==6.0.3
 optuna==4.8.0
 tzdata==2026.5
+# Espelho das versões no Vertex AI (Model Registry e Experiments); traz o google-cloud-storage
+google-cloud-aiplatform==2.10.0
 # Chronos (o torch CPU é instalado à parte no Dockerfile)
 chronos-forecasting==2.3.2
 transformers==5.20.1

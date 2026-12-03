@@ -59,6 +59,20 @@ inferencia:
   # informa nada. Os horizontes longos não passam pelo walk-forward, que avalia só 3, 7 e 14 dias.
   atraso_maximo: 90
 
+vertex:
+  # Espelho das versões no Vertex AI (ver pipeline/vertex.py). O BigQuery continua sendo a fonte da
+  # verdade: cada linha de mlops.versoes vira uma versão do modelo no Model Registry, o apelido
+  # "producao" acompanha mlops.producao_atual e cada treino vira uma execução no Vertex Experiments.
+  # Não cria endpoint: as previsões seguem pelo job e pela API de inferência.
+  ativo: true
+  regiao: us-central1
+  modelo_id: previsao-precos-ceasa
+  experimento: treino-precos-ceasa
+  apelido_producao: producao
+  artefatos: gs://pdm-ceasa-dados/mlops/vertex   # uma pasta por versão, com o pacote dela
+  # Imagem do job treino-precos: código de previsão e pesos do Chronos (baixados no build)
+  imagem: us-central1-docker.pkg.dev/pdm-ceasa/cloud-run-source-deploy/treino-precos:latest
+
 estatisticos:
   janela_treino: 1095      # usa os últimos 3 anos de cada série (ARIMA, ETS e Theta ficam lentos com 16 anos diários)
 
